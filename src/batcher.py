@@ -174,6 +174,8 @@ def learn_memory(
     report_path: Path,
     memory_path: Path,
 ) -> dict[str, Any]:
+    if not queue_path.is_file():
+        raise FileNotFoundError(f"Fila de tradução não encontrada: {queue_path}")
     if not report_path.is_file():
         raise RuntimeError("Relatório de validação não encontrado. Valide antes de gravar na memória.")
     report = load_json(report_path)

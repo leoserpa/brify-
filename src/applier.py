@@ -18,6 +18,7 @@ import copy
 import difflib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,7 @@ if str(ROOT_DIR) not in sys.path:
 from src.common import (  # noqa: E402
     LOCALE_FILE_RE,
     load_json,
+    safe_resolve_under,
     save_json,
     sha256_file,
 )
@@ -269,7 +271,10 @@ def build_planned_changes(
 
     for rel_file, file_entries in sorted(entries_by_file.items()):
         meta = files_meta[rel_file]
-        src_path = project_root / rel_file
+        try:
+            src_path = safe_resolve_under(project_root, rel_file)
+        except ValueError as exc:
+            raise SafetyError(str(exc)) from exc
         if not src_path.is_file():
             raise SafetyError(f"Arquivo original não encontrado: {src_path}")
 
@@ -360,14 +365,22 @@ def _verify_written_files(project_root: Path, planned: list[dict[str, Any]]) -> 
 
 def _run_external_verify(project_root: Path, verify_cmd: str, timeout: int = 120) -> tuple[bool, str]:
     try:
+        argv = shlex.split(verify_cmd)
+    except ValueError as exc:
+        return False, f"Comando de verificação inválido: {exc}"
+    if not argv:
+        return False, "Comando de verificação vazio."
+    try:
         proc = subprocess.run(
-            verify_cmd,
-            shell=True,
+            argv,
+            shell=False,
             cwd=str(project_root),
             capture_output=True,
             text=True,
             timeout=timeout,
         )
+    except FileNotFoundError:
+        return False, f"Executável não encontrado no comando de verificação: {argv[0]}"
     except subprocess.TimeoutExpired:
         return False, f"Comando de verificação excedeu o limite de {timeout}s."
     output = (proc.stdout + "\n" + proc.stderr).strip()
@@ -414,13 +427,24 @@ def apply_changes(
 
     modified_manifest: list[dict[str, str]] = []
     created_manifest: list[str] = []
+    created_meta_manifest: list[dict[str, str]] = []
 
     for item in planned:
-        target_path = project_root / item["target_rel"]
+        try:
+            target_path = safe_resolve_under(project_root, item["target_rel"])
+        except ValueError as exc:
+            raise SafetyError(str(exc)) from exc
         if item["is_new_file"]:
             created_manifest.append(item["target_rel"])
+            created_meta_manifest.append(
+                {
+                    "rel_path": item["target_rel"],
+                    "source_rel": item["source_rel"],
+                    "format": item.get("format", "unknown"),
+                }
+            )
         else:
-            backup_target = backup_files_dir / item["target_rel"]
+            backup_target = safe_resolve_under(backup_files_dir, item["target_rel"])
             backup_target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(target_path, backup_target)
             modified_manifest.append(
@@ -437,19 +461,25 @@ def apply_changes(
         "i18n_mode": i18n_mode,
         "modified_files": modified_manifest,
         "created_files": created_manifest,
+        "created_files_meta": created_meta_manifest,
     }
     save_json(backup_dir / "manifest.json", manifest)
 
-    for item in planned:
-        target_path = project_root / item["target_rel"]
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = target_path.with_name(target_path.name + ".translator.tmp")
-        with tmp_path.open("w", encoding="utf-8", newline="") as f:
-            f.write(item["new_content"])
-        os.replace(tmp_path, target_path)
-
-    # Mandatory post-write verification + mathematical code-integrity proof (auto-rollback on ANY failure)
+    # Atomic write + mandatory post-write verification + code-integrity proof (auto-rollback on ANY failure)
     try:
+        for item in planned:
+            target_path = safe_resolve_under(project_root, item["target_rel"])
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = target_path.with_name(target_path.name + ".translator.tmp")
+            try:
+                with tmp_path.open("w", encoding="utf-8", newline="") as f:
+                    f.write(item["new_content"])
+                os.replace(tmp_path, target_path)
+            except Exception:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+                raise
+
         _verify_written_files(project_root, planned)
         from src.code_guard import audit_code_integrity
         integrity = audit_code_integrity(queue_path, backups_root, audit_report_path=None, backup_id=ts)
@@ -489,7 +519,10 @@ def rollback_backup(backups_root: Path, backup_id: str | None = None) -> dict[st
     if not candidates:
         raise SafetyError("Nenhum backup disponível para rollback.")
 
-    backup_dir = (backups_root / backup_id) if backup_id else candidates[-1]
+    try:
+        backup_dir = safe_resolve_under(backups_root, backup_id) if backup_id else candidates[-1]
+    except ValueError as exc:
+        raise SafetyError(str(exc)) from exc
     manifest_path = backup_dir / "manifest.json"
     if not manifest_path.is_file():
         raise SafetyError(f"Manifesto de backup não encontrado: {manifest_path}")
@@ -502,8 +535,11 @@ def rollback_backup(backups_root: Path, backup_id: str | None = None) -> dict[st
 
     for entry in manifest.get("modified_files", []):
         rel_path = entry["rel_path"]
-        backup_file = backup_dir / entry["backup_rel"]
-        target_path = project_root / rel_path
+        try:
+            backup_file = safe_resolve_under(backup_dir, entry["backup_rel"])
+            target_path = safe_resolve_under(project_root, rel_path)
+        except ValueError as exc:
+            raise SafetyError(str(exc)) from exc
         shutil.copy2(backup_file, target_path)
         actual_hash = sha256_file(target_path)
         if actual_hash != entry["original_sha256"]:
@@ -513,7 +549,10 @@ def rollback_backup(backups_root: Path, backup_id: str | None = None) -> dict[st
         restored.append(rel_path)
 
     for rel_path in manifest.get("created_files", []):
-        target_path = project_root / rel_path
+        try:
+            target_path = safe_resolve_under(project_root, rel_path)
+        except ValueError as exc:
+            raise SafetyError(str(exc)) from exc
         if target_path.exists():
             target_path.unlink()
             removed.append(rel_path)

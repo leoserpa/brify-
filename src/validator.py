@@ -39,10 +39,20 @@ RAW_AMP_RE = re.compile(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)")
 COMPACT_UI_TAGS = {"button", "a", "th", "option", "tab", "label"}
 
 
-def _find_missing_dnt_terms(source: str, translated: str, dnt_terms: list[str]) -> list[str]:
+def _compile_dnt_patterns(dnt_terms: list[str]) -> list[tuple[str, re.Pattern[str]]]:
+    return [
+        (term, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])", re.IGNORECASE))
+        for term in dnt_terms
+    ]
+
+
+def _find_missing_dnt_terms(
+    source: str,
+    translated: str,
+    compiled_dnt: list[tuple[str, re.Pattern[str]]],
+) -> list[str]:
     missing: list[str] = []
-    for term in dnt_terms:
-        pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])", re.IGNORECASE)
+    for term, pattern in compiled_dnt:
         if pattern.search(source) and not pattern.search(translated):
             missing.append(term)
     return missing
@@ -77,6 +87,7 @@ def validate_queue(
     queue = load_json(queue_path)
     glossary = load_json(glossary_path) if glossary_path.is_file() else {}
     dnt_terms: list[str] = glossary.get("do_not_translate", [])
+    compiled_dnt = _compile_dnt_patterns(dnt_terms)
 
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
@@ -244,7 +255,7 @@ def validate_queue(
                 )
 
         # 8. Glossary Do-Not-Translate check
-        missing_dnt = _find_missing_dnt_terms(src, dst, dnt_terms)
+        missing_dnt = _find_missing_dnt_terms(src, dst, compiled_dnt)
         if missing_dnt:
             issue = {
                 "id": eid,

@@ -169,3 +169,15 @@ def is_translatable_human_text(text: str) -> bool:
     if len(letters) < 2:
         return False
     return True
+
+
+def safe_resolve_under(base_dir: Path, rel_path: str | Path) -> Path:
+    """Resolve rel_path under base_dir and block any path traversal outside base_dir."""
+    base = base_dir.resolve()
+    rel = Path(rel_path)
+    if rel.is_absolute():
+        raise ValueError(f"Caminho absoluto não permitido fora do projeto: {rel_path}")
+    resolved = (base / rel).resolve()
+    if not resolved.is_relative_to(base):
+        raise ValueError(f"Path traversal bloqueado: {rel_path!r} escapa de {base}")
+    return resolved

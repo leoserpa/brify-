@@ -106,6 +106,15 @@ PY_UI_FIRST_ARG_FUNCS = {
 PY_UI_KEYWORD_ARGS = {"label", "placeholder", "info", "title", "description", "help"}
 
 
+
+def _read_utf8_safe(path: Path, rel_path: str) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        print(f"[EXTRATOR][AVISO] Arquivo ignorado (encoding não UTF-8): {rel_path}", file=sys.stderr)
+        return None
+
+
 def _walk_project_files(project_root: Path) -> list[Path]:
     files: list[Path] = []
     for path in sorted(project_root.rglob("*")):
@@ -882,7 +891,9 @@ def scan_project(
     if run_i18n:
         for f in i18n_json_files:
             rel = f.relative_to(project_root).as_posix()
-            raw = f.read_text(encoding="utf-8")
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
+                continue
             try:
                 data = json.loads(raw)
             except json.JSONDecodeError:
@@ -899,7 +910,9 @@ def scan_project(
 
         for f in i18n_yaml_files:
             rel = f.relative_to(project_root).as_posix()
-            raw = f.read_text(encoding="utf-8")
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
+                continue
             before = len(entries)
             _extract_yaml_entries(raw, rel, entries)
             if len(entries) > before:
@@ -911,7 +924,9 @@ def scan_project(
 
         for f in i18n_js_ts_files:
             rel = f.relative_to(project_root).as_posix()
-            raw = f.read_text(encoding="utf-8")
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
+                continue
             before = len(entries)
             _extract_js_ts_locale_entries(raw, rel, entries)
             if len(entries) > before:
@@ -923,7 +938,9 @@ def scan_project(
 
         for f in i18n_properties_files:
             rel = f.relative_to(project_root).as_posix()
-            raw = f.read_text(encoding="utf-8")
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
+                continue
             before = len(entries)
             _extract_properties_entries(raw, rel, entries)
             if len(entries) > before:
@@ -935,7 +952,9 @@ def scan_project(
 
         for f in po_files:
             rel = f.relative_to(project_root).as_posix()
-            raw = f.read_text(encoding="utf-8")
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
+                continue
             before = len(entries)
             _extract_po_entries(raw, rel, entries)
             if len(entries) > before:
@@ -947,7 +966,9 @@ def scan_project(
 
         for f in android_xml_files:
             rel = f.relative_to(project_root).as_posix()
-            raw = f.read_text(encoding="utf-8")
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
+                continue
             before = len(entries)
             _extract_android_xml_entries(raw, rel, entries)
             if len(entries) > before:

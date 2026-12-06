@@ -432,6 +432,42 @@ class TestPoAndAndroidXml(unittest.TestCase):
         self.assertEqual(sha256_file(self.po_file), orig_po)
 
 
+class TestOcrHardeningFixes(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_path_traversal_blocked_and_non_utf8_i18n_skipped_safely(self) -> None:
+        from src.common import safe_resolve_under
+
+        # 1. Path traversal must be blocked
+        with self.assertRaises(ValueError):
+            safe_resolve_under(self.root, "../../etc/passwd")
+        with self.assertRaises(ValueError):
+            safe_resolve_under(self.root, "/etc/passwd")
+
+        # 2. Rollback with traversal backup_id must raise SafetyError
+        backups = self.root / "backups"
+        (backups / "20260101_000000").mkdir(parents=True)
+        (backups / "20260101_000000" / "manifest.json").write_text("{}", encoding="utf-8")
+        with self.assertRaises(SafetyError):
+            rollback_backup(backups, backup_id="../../etc")
+
+        # 3. Legacy non-UTF-8 (GBK) i18n file must be skipped cleanly without crashing scan_project
+        project = self.root / "legacy_i18n"
+        (project / "locales").mkdir(parents=True)
+        (project / "locales" / "en.properties").write_bytes(b"greeting = Hello\n")
+        (project / "locales" / "zh.properties").write_bytes("title = 中文标题\n".encode("gbk"))
+
+        q_path = self.root / "q.json"
+        queue = scan_project(project, q_path, mode="i18n")
+        self.assertEqual(queue["summary"]["total_entries"], 1)
+        self.assertEqual(queue["entries"][0]["source_text"], "Hello")
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -515,7 +551,7 @@ class TestBatcherMemoryAndAutoRollback(unittest.TestCase):
                 report_path,
                 backups_dir,
                 dry_run=False,
-                verify_cmd="exit 1",
+                verify_cmd="python3 -c 'import sys; sys.exit(1)'",
             )
         # File MUST be byte-for-byte identical to original after auto-rollback!
         self.assertEqual(sha256_file(self.locale_file), orig_hash)

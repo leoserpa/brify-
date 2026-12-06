@@ -39,7 +39,7 @@ from src.applier import (  # noqa: E402
     _format_python_string_literal,
     rollback_backup,
 )
-from src.common import load_json, save_json  # noqa: E402
+from src.common import load_json, safe_resolve_under, save_json  # noqa: E402
 from src.scanner import _line_col_to_char_offset  # noqa: E402
 
 
@@ -212,7 +212,7 @@ def audit_code_integrity(
     if not candidates:
         raise FileNotFoundError(f"Nenhum backup encontrado em {backups_root} para auditoria.")
 
-    backup_dir = (backups_root / backup_id) if backup_id else candidates[-1]
+    backup_dir = safe_resolve_under(backups_root, backup_id) if backup_id else candidates[-1]
     manifest = load_json(backup_dir / "manifest.json")
     queue = load_json(queue_path)
 
@@ -229,8 +229,8 @@ def audit_code_integrity(
 
     for item in manifest.get("modified_files", []):
         rel_path = item["rel_path"]
-        backup_file = backup_dir / item["backup_rel"]
-        current_file = project_root / rel_path
+        backup_file = safe_resolve_under(backup_dir, item["backup_rel"])
+        current_file = safe_resolve_under(project_root, rel_path)
         meta = files_meta.get(rel_path, {})
         fmt = meta.get("format", "unknown")
         file_entries = entries_by_source.get(rel_path, [])
@@ -288,18 +288,38 @@ def audit_code_integrity(
         for vmsg in violations:
             all_violations.append({"file": rel_path, "message": vmsg})
 
+    created_meta_map = {
+        m["rel_path"]: m for m in manifest.get("created_files_meta", [])
+    }
     for rel_created in manifest.get("created_files", []):
-        current_file = project_root / rel_created
+        current_file = safe_resolve_under(project_root, rel_created)
+        cmeta = created_meta_map.get(rel_created, {})
+        source_rel = cmeta.get("source_rel")
         violations = []
         proofs = []
         if not current_file.is_file():
             violations.append(f"Arquivo criado não encontrado: {rel_created}")
         elif current_file.suffix.lower() == ".json":
-            try:
-                json.loads(current_file.read_text(encoding="utf-8"))
-                proofs.append("new_pt_br_json_valid")
-            except json.JSONDecodeError as exc:
-                violations.append(f"Novo arquivo JSON inválido ({rel_created}): {exc}")
+            curr_text = current_file.read_text(encoding="utf-8")
+            if source_rel:
+                src_file = safe_resolve_under(project_root, source_rel)
+                if src_file.is_file():
+                    v = _check_json_isomorphism(
+                        src_file.read_text(encoding="utf-8"),
+                        curr_text,
+                        entries_by_source.get(source_rel, []),
+                    )
+                    violations.extend(v)
+                    if not v:
+                        proofs.append("new_pt_br_json_schema_isomorphic_100pct")
+                else:
+                    violations.append(f"Arquivo fonte de idioma não encontrado: {source_rel}")
+            else:
+                try:
+                    json.loads(curr_text)
+                    proofs.append("new_pt_br_json_valid")
+                except json.JSONDecodeError as exc:
+                    violations.append(f"Novo arquivo JSON inválido ({rel_created}): {exc}")
         else:
             proofs.append("new_locale_file_present")
 
