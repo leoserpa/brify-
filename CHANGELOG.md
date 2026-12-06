@@ -2,6 +2,23 @@
 
 Todas as mudanças relevantes deste projeto são documentadas neste arquivo.
 
+## [0.4.0] - 2026-12-06
+### Added
+- Novo módulo `src/extractors.py` em Python stdlib puro com extratores léxicos para código JS/TS (incluindo template literals e locales `zh-CN`/`en-US` → `pt-BR`), literais Go (`"..."` e `` `...` ``), Markdown (preservando frontmatter YAML e blocos de código) e scripts Shell (`.sh`).
+- Modo `--mode fullstack` e flags granulares (`--include-code`, `--include-docs`, `--include-scripts`, `--include-tests`, `--include-locales`) em `src/scanner.py`.
+- Guardrails para strings funcionais (`needs_review` / `review_reason`): `skip: true` automático para `regexp.MustCompile`/`RegExp`, alerta para comparações (`Contains`/`HasPrefix`/`case`) e chaves de mapa, e bloqueio em `src/validator.py` quando `strings.Repeat` de 1 runa altera o tamanho.
+- Validação de ordem e contagem de verbos Go `fmt` (`%s`, `%d`, `%v`, `%w`, etc.) e verificação de crase interna em raw strings Go em `src/validator.py`, além de `verify_go_syntax` e `bash -n` pós-escrita em `src/applier.py` e `src/code_guard.py`.
+- Sincronização automática de traduções de produção para testes idênticos (`is_test`) em `src/batcher.py merge`.
+- Suíte de testes end-to-end para os recursos v2 em `tests/test_fullstack_v2.py` e decisão arquitetural `docs/decisions/ADR-005-extratores-fullstack-e-guardrails-funcionais.md`.
+
+### Changed
+- `src/validator.py` agora aceita flexão natural de plural (`s`/`es`) para termos em `do_not_translate` (ex.: `Token` → `Tokens`, `URL` → `URLs`, `ID` → `IDs`), evitando falsos positivos com `--strict-glossary`.
+- `config/translation_memory.json` enriquecida com traduções validadas aprendidas em lote.
+- Documentação atualizada em `README.md` e `.agent/workflows/traduzir-projeto.md`.
+
+### Fixed
+- Compatibilidade unificada em `src/applier.py` e `src/code_guard.py` via `format_span_replacement`, garantindo tratamento consistente de `python_ast`/`python_ui_str` e novos formatos (`js_code`, `go_literal`, `markdown`, `shell`).
+
 ## [0.3.2] - 2026-12-05
 ### Fixed
 - Contenção de caminho (`safe_resolve_under`) contra *path traversal* em `src/common.py`, `src/applier.py` e `src/code_guard.py`.

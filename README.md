@@ -1,6 +1,6 @@
-# BRify (Tradutor Seguro de Interface PT-BR)
+# BRify (Tradutor Seguro de Software PT-BR)
 
-Automação para traduzir **exclusivamente a interface gráfica (UI/i18n)** de projetos baixados do GitHub (chinês, inglês, japonês e outros idiomas) para **Português do Brasil (PT-BR)**, preservando termos técnicos consolidados em inglês (*Login, Dashboard, API, Token, Deploy*) e garantindo que **nenhuma lógica de código seja alterada**.
+Automação para traduzir projetos baixados do GitHub (chinês, inglês, japonês e outros idiomas) para **Português do Brasil (PT-BR)** — desde a **interface gráfica (UI/i18n)** até o modo **fullstack** (código JS/TS, backend Go, documentação Markdown e scripts Shell) — preservando termos técnicos consolidados em inglês (*Login, Dashboard, API, Token, Deploy*) e garantindo que **nenhuma lógica de código seja alterada**.
 
 ## Quick Start
 
@@ -26,7 +26,8 @@ Automação para traduzir **exclusivamente a interface gráfica (UI/i18n)** de p
 
 | Comando | Descrição |
 | :--- | :--- |
-| `python3 src/scanner.py <dir>` | Escaneia o projeto em modo somente leitura e gera `work/translation_queue.json` |
+| `python3 src/scanner.py <dir>` | Escaneia UI/i18n em modo somente leitura e gera `work/translation_queue.json` (use `--mode fullstack` para incluir código JS/TS, Go, Markdown, `.sh` e locales) |
+| `python3 src/scanner.py <dir> --include-code --include-tests` | Inclui strings de código JS/TS e Go junto com sincronização automática de testes |
 | `python3 src/batcher.py split` | Aplica `config/translation_memory.json`, deduplica e cria lotes em `work/batches/` |
 | `python3 src/batcher.py merge` | Mescla os lotes traduzidos de volta para `work/translation_queue.json` |
 | `python3 src/validator.py --strict-glossary` | Valida placeholders, tags HTML, CJK residual, glossário e gera certificado SHA-256 |
@@ -53,9 +54,10 @@ O projeto opera em **5 agentes especializados** (`.agent/agents/`) orquestrados 
 - [ADR-002: Prioridade Nível 1 (i18n) sobre Extração Cirúrgica de UI (Nível 2)](docs/decisions/ADR-002-prioridade-i18n-sobre-ui.md)
 - [ADR-003: Certificado SHA-256, Auto-Rollback e Revisor Matemático de Integridade](docs/decisions/ADR-003-certificado-sha256-e-code-guard.md)
 - [ADR-004: Zero Dependências Externas (Python 3 Stdlib) e Deduplicação em Lotes](docs/decisions/ADR-004-stdlib-python-e-lotes.md)
+- [ADR-005: Extratores Fullstack em Stdlib e Guardrails para Strings Funcionais](docs/decisions/ADR-005-extratores-fullstack-e-guardrails-funcionais.md)
 
 ## Contributing & Documentation Rules
 
 - Mudanças arquiteturais significativas devem gerar um novo ADR em `docs/decisions/` (nunca apague ADRs antigos; use `Superseded by ADR-XXX` quando substituir uma decisão).
 - Atualize o [CHANGELOG.md](CHANGELOG.md) adicionando entradas datadas para novas funcionalidades ou correções.
-- Qualquer alteração nos scripts em `src/` deve manter 100% de aprovação na suíte `tests/test_pipeline.py`.
+- Qualquer alteração nos scripts em `src/` deve manter 100% de aprovação na suíte completa (`tests/test_pipeline.py` e `tests/test_fullstack_v2.py`).

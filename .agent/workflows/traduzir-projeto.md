@@ -8,12 +8,12 @@ Orquestra os **5 agentes especializados** em sequência estrita para garantir **
 
 ## Passo 1 — Extração + Memória + Lotes (Agente 01: `.agent/agents/01-extrator.md`)
 1. Peça o caminho do projeto baixado do GitHub (se ainda não informado).
-2. Escaneie em modo somente leitura e gere lotes deduplicados:
+2. Escaneie em modo somente leitura e gere lotes deduplicados (`--mode auto` para UI/i18n, ou `--mode fullstack` para incluir código JS/TS, Go, Markdown, `.sh` e locales; adicione `--include-tests` se quiser incluir arquivos de teste):
 ```bash
 python3 src/scanner.py "<CAMINHO_DO_PROJETO>"
 python3 src/batcher.py split --batch-size 60
 ```
-3. Informe o resumo: modo detectado, arquivos, textos já preenchidos pela memória e quantidade de lotes.
+3. Informe o resumo: modo detectado, arquivos, textos já preenchidos pela memória, itens marcados com `needs_review` e quantidade de lotes.
 
 ## Passo 2 — Tradução PT-BR em Lotes (Agente 02: `.agent/agents/02-tradutor-ptbr.md`)
 1. Leia `config/glossary_pt_br.json`.

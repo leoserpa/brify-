@@ -34,6 +34,12 @@ from src.common import (  # noqa: E402
     save_json,
     sha256_file,
 )
+from src.extractors import (  # noqa: E402
+    extract_go_literal_entries,
+    extract_js_ts_code_entries,
+    extract_markdown_entries,
+    extract_shell_entries,
+)
 
 # Strict allowlist of HTML/JSX attributes that carry visible/accessible UI text
 SAFE_UI_ATTRIBUTES = {"placeholder", "title", "alt", "aria-label", "label"}
@@ -845,10 +851,21 @@ def scan_project(
     output_path: Path,
     mode: str = "auto",
     source_lang: str | None = None,
+    include_code: bool = False,
+    include_docs: bool = False,
+    include_scripts: bool = False,
+    include_tests: bool = False,
+    include_locales: bool = False,
 ) -> dict[str, Any]:
     project_root = project_root.resolve()
     if not project_root.is_dir():
         raise FileNotFoundError(f"Diretório do projeto não encontrado: {project_root}")
+
+    if mode == "fullstack":
+        include_code = True
+        include_docs = True
+        include_scripts = True
+        include_locales = True
 
     all_files = _walk_project_files(project_root)
 
@@ -882,11 +899,32 @@ def scan_project(
     ui_files = [f for f in all_files if f.suffix.lower() in ui_exts]
     py_files = [f for f in all_files if f.suffix.lower() == ".py"]
 
-    run_i18n = mode in {"i18n", "all"} or (mode == "auto" and has_i18n)
-    run_ui = mode in {"ui", "all"} or (mode == "auto" and not has_i18n)
+    # Level 3 (Fullstack code / docs / scripts) discovery
+    js_ts_code_exts = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+    i18n_js_ts_set = set(i18n_js_ts_files)
+    js_ts_code_files = [
+        f for f in all_files
+        if f.suffix.lower() in js_ts_code_exts
+        and f not in i18n_js_ts_set
+        and (include_tests or not re.search(r"\.(test|spec)\.[cm]?[jt]sx?$", f.name))
+    ]
+    go_files = [
+        f for f in all_files
+        if f.suffix.lower() == ".go"
+        and (include_tests or not f.name.endswith("_test.go"))
+    ]
+    md_files = [
+        f for f in all_files
+        if f.suffix.lower() == ".md" and f.name.upper() != "CHANGELOG.MD"
+    ]
+    sh_files = [f for f in all_files if f.suffix.lower() == ".sh"]
+
+    run_i18n = mode in {"i18n", "all", "fullstack"} or (mode == "auto" and has_i18n)
+    run_ui = mode in {"ui", "all", "fullstack"} or (mode == "auto" and not has_i18n)
 
     files_meta: dict[str, dict[str, Any]] = {}
     entries: list[dict[str, Any]] = []
+    occupied_spans_by_file: dict[str, list[tuple[int, int]]] = {}
 
     if run_i18n:
         for f in i18n_json_files:
@@ -993,6 +1031,9 @@ def scan_project(
                     "format": "markup",
                     "mode": "ui_text",
                 }
+                occupied_spans_by_file[rel] = [
+                    (e["start"], e["end"]) for e in entries[before:] if "start" in e and "end" in e
+                ]
 
         for f in py_files:
             rel = f.relative_to(project_root).as_posix()
@@ -1009,15 +1050,84 @@ def scan_project(
                     "mode": "ui_text",
                 }
 
+    if include_code:
+        for f in js_ts_code_files:
+            rel = f.relative_to(project_root).as_posix()
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
+                continue
+            before = len(entries)
+            extract_js_ts_code_entries(
+                raw,
+                rel,
+                entries,
+                existing_spans=occupied_spans_by_file.get(rel),
+                include_locales=include_locales,
+            )
+            if len(entries) > before and rel not in files_meta:
+                files_meta[rel] = {
+                    "sha256": sha256_file(f),
+                    "format": "js_code",
+                    "mode": "js_code",
+                }
+
+        for f in go_files:
+            rel = f.relative_to(project_root).as_posix()
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
+                continue
+            before = len(entries)
+            extract_go_literal_entries(raw, rel, entries)
+            if len(entries) > before:
+                files_meta[rel] = {
+                    "sha256": sha256_file(f),
+                    "format": "go_literal",
+                    "mode": "go_code",
+                }
+
+    if include_docs:
+        for f in md_files:
+            rel = f.relative_to(project_root).as_posix()
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
+                continue
+            before = len(entries)
+            extract_markdown_entries(raw, rel, entries)
+            if len(entries) > before:
+                files_meta[rel] = {
+                    "sha256": sha256_file(f),
+                    "format": "markdown",
+                    "mode": "docs",
+                }
+
+    if include_scripts:
+        for f in sh_files:
+            rel = f.relative_to(project_root).as_posix()
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
+                continue
+            before = len(entries)
+            extract_shell_entries(raw, rel, entries)
+            if len(entries) > before:
+                files_meta[rel] = {
+                    "sha256": sha256_file(f),
+                    "format": "shell",
+                    "mode": "script",
+                }
+
     for idx, entry in enumerate(entries, start=1):
         entry["id"] = f"T{idx:05d}"
 
-    effective_mode = "i18n" if (run_i18n and not run_ui) else ("ui" if (run_ui and not run_i18n) else "all")
+    effective_mode = (
+        "fullstack"
+        if mode == "fullstack"
+        else ("i18n" if (run_i18n and not run_ui) else ("ui" if (run_ui and not run_i18n) else "all"))
+    )
     cjk_count = sum(1 for e in entries if has_cjk(e["source_text"]))
     unique_count = len({e["source_text"] for e in entries})
 
     queue = {
-        "version": "1.1",
+        "version": "2.0",
         "project_root": str(project_root),
         "scan_mode": effective_mode,
         "summary": {
@@ -1026,6 +1136,11 @@ def scan_project(
             "unique_texts": unique_count,
             "i18n_entries": sum(1 for e in entries if e["mode"] == "i18n"),
             "ui_text_entries": sum(1 for e in entries if e["mode"] == "ui_text"),
+            "code_entries": sum(1 for e in entries if e["mode"] in {"js_code", "js_test", "go_code", "go_test"}),
+            "docs_entries": sum(1 for e in entries if e["mode"] == "docs"),
+            "script_entries": sum(1 for e in entries if e["mode"] == "script"),
+            "locale_entries": sum(1 for e in entries if e["mode"] == "locale"),
+            "needs_review_entries": sum(1 for e in entries if e.get("needs_review")),
             "cjk_entries": cjk_count,
         },
         "files": files_meta,
@@ -1038,7 +1153,7 @@ def scan_project(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Extrator seguro (somente leitura) de textos de UI/i18n para tradução PT-BR."
+        description="Extrator seguro (somente leitura) de textos de UI/i18n/código/docs para tradução PT-BR."
     )
     parser.add_argument("project_dir", type=Path, help="Caminho do projeto baixado do GitHub")
     parser.add_argument(
@@ -1049,9 +1164,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=["auto", "i18n", "ui", "all"],
+        choices=["auto", "i18n", "ui", "all", "fullstack"],
         default="auto",
-        help="auto: prioriza i18n (zero toque em código) e só usa UI hardcoded se não houver i18n",
+        help="auto: prioriza i18n; fullstack: inclui UI + código JS/TS/Go + Markdown + scripts + locales",
     )
     parser.add_argument(
         "--source-lang",
@@ -1059,9 +1174,24 @@ def main() -> int:
         default=None,
         help="Idioma de origem preferencial (ex: en, zh-CN, all)",
     )
+    parser.add_argument("--include-code", action="store_true", help="Inclui strings em código JS/TS e Go")
+    parser.add_argument("--include-docs", action="store_true", help="Inclui arquivos Markdown (exceto CHANGELOG.md)")
+    parser.add_argument("--include-scripts", action="store_true", help="Inclui mensagens de scripts Shell (.sh)")
+    parser.add_argument("--include-tests", action="store_true", help="Inclui arquivos de teste (*_test.go, *.test.*)")
+    parser.add_argument("--include-locales", action="store_true", help="Detecta locales zh-CN/en-US para troca para pt-BR")
     args = parser.parse_args()
 
-    queue = scan_project(args.project_dir, args.output, mode=args.mode, source_lang=args.source_lang)
+    queue = scan_project(
+        args.project_dir,
+        args.output,
+        mode=args.mode,
+        source_lang=args.source_lang,
+        include_code=args.include_code,
+        include_docs=args.include_docs,
+        include_scripts=args.include_scripts,
+        include_tests=args.include_tests,
+        include_locales=args.include_locales,
+    )
     s = queue["summary"]
     print(f"[EXTRATOR] Projeto analisado (SOMENTE LEITURA): {queue['project_root']}")
     print(f"[EXTRATOR] Modo selecionado: {queue['scan_mode']}")
@@ -1069,7 +1199,8 @@ def main() -> int:
         f"[EXTRATOR] Arquivos: {s['total_files']} | "
         f"Entradas totais: {s['total_entries']} | "
         f"Textos únicos: {s['unique_texts']} "
-        f"(i18n: {s['i18n_entries']}, UI: {s['ui_text_entries']}, CJK: {s['cjk_entries']})"
+        f"(i18n: {s['i18n_entries']}, UI: {s['ui_text_entries']}, código: {s['code_entries']}, "
+        f"docs: {s['docs_entries']}, scripts: {s['script_entries']}, revisão: {s['needs_review_entries']}, CJK: {s['cjk_entries']})"
     )
     print(f"[EXTRATOR] Fila salva em: {args.output}")
     return 0

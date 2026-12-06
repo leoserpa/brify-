@@ -38,6 +38,7 @@ from src.common import (  # noqa: E402
     save_json,
     sha256_file,
 )
+from src.extractors import verify_go_syntax  # noqa: E402
 
 
 class SafetyError(RuntimeError):
@@ -120,6 +121,69 @@ def _escape_yaml_value(value: str, quote: str) -> str:
     return value
 
 
+def _format_go_string_literal(value: str, quote: str) -> str:
+    if quote == "`":
+        if "`" in value:
+            raise SafetyError(f"Raw string Go não pode conter crase interna: {value!r}")
+        return f"`{value}`"
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+        .replace('"', '\\"')
+    )
+    return f'"{escaped}"'
+
+
+def _format_js_code_token(value: str, quote: str, token_kind: str) -> str:
+    if token_kind == "template":
+        escaped = value.replace("`", "\\`")
+        return f"`{escaped}`"
+    if token_kind == "template_head":
+        escaped = value.replace("`", "\\`")
+        return f"`{escaped}$" + "{"
+    if token_kind == "template_middle":
+        escaped = value.replace("`", "\\`")
+        return "}" + f"{escaped}$" + "{"
+    if token_kind == "template_tail":
+        escaped = value.replace("`", "\\`")
+        return "}" + f"{escaped}`"
+    q = quote if quote in ('"', "'") else '"'
+    return f"{q}{_escape_js_string(value, q)}{q}"
+
+
+def _escape_shell_value(value: str, quote: str) -> str:
+    if quote == '"':
+        return value.replace('"', '\\"')
+    if quote == "'":
+        return value.replace("'", "'\"'\"'")
+    return value
+
+
+def format_span_replacement(entry: dict[str, Any], file_format: str) -> str:
+    """Format the exact replacement text for a span-based entry (shared by applier & code_guard)."""
+    dst = entry["translated_text"]
+    entry_fmt = entry.get("format", file_format)
+    if file_format == "po" or entry_fmt == "po":
+        return _format_po_msgstr(dst)
+    if entry_fmt == "js_locale":
+        return _escape_js_string(dst, entry.get("quote", "'"))
+    if entry_fmt == "js_code":
+        return _format_js_code_token(dst, entry.get("quote", '"'), entry.get("token_kind", "string"))
+    if entry_fmt == "go_literal":
+        return _format_go_string_literal(dst, entry.get("quote", '"'))
+    if entry_fmt == "yaml":
+        return _escape_yaml_value(dst, entry.get("quote", ""))
+    if file_format == "python_ast" or entry_fmt in {"python_ast", "python_ui_str"}:
+        return _format_python_string_literal(dst, entry.get("quote", '"'))
+    if entry_fmt == "markup_attr":
+        return _escape_markup_attr(dst, entry.get("quote", '"'))
+    if entry_fmt == "shell":
+        return _escape_shell_value(dst, entry.get("quote", '"'))
+    return dst
+
+
 def _format_python_string_literal(value: str, quote: str) -> str:
     q = quote if quote in ('"', "'") else '"'
     escaped = (
@@ -199,12 +263,13 @@ def _apply_span_entries(
             )
         prev_end = end
 
-        if file_format == "python_ast":
+        entry_fmt = entry.get("format", file_format)
+        if file_format == "python_ast" or entry_fmt in {"python_ast", "python_ui_str", "go_literal", "js_code"}:
             actual = raw_content[start:end]
             expected_raw = entry.get("raw_token")
             if actual != expected_raw:
                 raise SafetyError(
-                    f"Divergência exata no token Python [{start}:{end}] de {entry['file']} ({entry['id']}): "
+                    f"Divergência exata no token {entry_fmt} [{start}:{end}] de {entry['file']} ({entry['id']}): "
                     f"esperado {expected_raw!r}, encontrado {actual!r}"
                 )
         elif file_format != "po":
@@ -219,21 +284,7 @@ def _apply_span_entries(
     for entry in reversed(sorted_asc):
         start = entry["start"]
         end = entry["end"]
-        dst = entry["translated_text"]
-
-        if file_format == "po":
-            replacement = _format_po_msgstr(dst)
-        elif file_format == "js_locale":
-            replacement = _escape_js_string(dst, entry.get("quote", "'"))
-        elif file_format == "yaml":
-            replacement = _escape_yaml_value(dst, entry.get("quote", ""))
-        elif file_format == "python_ast":
-            replacement = _format_python_string_literal(dst, entry.get("quote", '"'))
-        elif entry.get("format") == "markup_attr":
-            replacement = _escape_markup_attr(dst, entry.get("quote", '"'))
-        else:
-            replacement = dst
-
+        replacement = format_span_replacement(entry, file_format=file_format)
         result = result[:start] + replacement + result[end:]
 
     if file_format == "android_xml":
@@ -246,6 +297,11 @@ def _apply_span_entries(
             ast.parse(result)
         except SyntaxError as exc:
             raise SafetyError(f"Sintaxe Python inválida após tradução: {exc}") from exc
+    elif file_format == "go_literal":
+        try:
+            verify_go_syntax(result)
+        except ValueError as exc:
+            raise SafetyError(f"Sintaxe Go inválida após tradução: {exc}") from exc
 
     return result
 
@@ -315,7 +371,19 @@ def build_planned_changes(
                         "entries_count": len(file_entries),
                     }
                 )
-        elif fmt in {"markup", "po", "android_xml", "js_locale", "yaml", "properties", "python_ast"}:
+        elif fmt in {
+            "markup",
+            "po",
+            "android_xml",
+            "js_locale",
+            "js_code",
+            "go_literal",
+            "markdown",
+            "shell",
+            "yaml",
+            "properties",
+            "python_ast",
+        }:
             new_content = _apply_span_entries(raw_content, file_entries, file_format=fmt)
             if fmt in {"js_locale", "yaml"} and i18n_mode == "create-pt-br":
                 target_rel = _derive_pt_br_path(rel_file)
@@ -350,7 +418,8 @@ def build_planned_changes(
 
 
 def _verify_written_files(project_root: Path, planned: list[dict[str, Any]]) -> None:
-    """Built-in post-write syntax verification for JSON, XML, and Python files."""
+    """Built-in post-write syntax verification for JSON, XML, Python, Go, and Shell files."""
+    bash_path = shutil.which("bash")
     for item in planned:
         target = project_root / item["target_rel"]
         content = target.read_text(encoding="utf-8")
@@ -361,6 +430,18 @@ def _verify_written_files(project_root: Path, planned: list[dict[str, Any]]) -> 
             ET.fromstring(content)
         elif suffix == ".py":
             ast.parse(content)
+        elif suffix == ".go":
+            verify_go_syntax(content)
+        elif suffix == ".sh" and bash_path:
+            proc = subprocess.run(
+                [bash_path, "-n", str(target)],
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if proc.returncode != 0:
+                raise SafetyError(f"Sintaxe Shell inválida em {item['target_rel']}: {proc.stderr.strip()}")
 
 
 def _run_external_verify(project_root: Path, verify_cmd: str, timeout: int = 120) -> tuple[bool, str]:

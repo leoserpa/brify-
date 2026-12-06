@@ -34,26 +34,38 @@ from src.common import (  # noqa: E402
     save_json,
     sha256_file,
 )
+from src.extractors import extract_go_fmt_verbs  # noqa: E402
 
 RAW_AMP_RE = re.compile(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)")
 COMPACT_UI_TAGS = {"button", "a", "th", "option", "tab", "label"}
 
 
-def _compile_dnt_patterns(dnt_terms: list[str]) -> list[tuple[str, re.Pattern[str]]]:
-    return [
-        (term, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])", re.IGNORECASE))
-        for term in dnt_terms
-    ]
+def _compile_dnt_patterns(
+    dnt_terms: list[str],
+) -> list[tuple[str, re.Pattern[str], re.Pattern[str]]]:
+    compiled: list[tuple[str, re.Pattern[str], re.Pattern[str]]] = []
+    for term in dnt_terms:
+        src_pat = re.compile(
+            rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        )
+        # Allow natural plural inflection (e.g., Token -> Tokens, URL -> URLs, ID -> IDs)
+        dst_pat = re.compile(
+            rf"(?<![A-Za-z0-9_]){re.escape(term)}(?:e?s)?(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        )
+        compiled.append((term, src_pat, dst_pat))
+    return compiled
 
 
 def _find_missing_dnt_terms(
     source: str,
     translated: str,
-    compiled_dnt: list[tuple[str, re.Pattern[str]]],
+    compiled_dnt: list[tuple[str, re.Pattern[str], re.Pattern[str]]],
 ) -> list[str]:
     missing: list[str] = []
-    for term, pattern in compiled_dnt:
-        if pattern.search(source) and not pattern.search(translated):
+    for term, src_pat, dst_pat in compiled_dnt:
+        if src_pat.search(source) and not dst_pat.search(translated):
             missing.append(term)
     return missing
 
@@ -224,7 +236,31 @@ def validate_queue(
                             ),
                         }
                     )
-        elif fmt in {"markup_attr", "yaml", "properties"}:
+        elif fmt == "go_literal":
+            src_verbs = extract_go_fmt_verbs(src)
+            dst_verbs = extract_go_fmt_verbs(dst)
+            if src_verbs != dst_verbs:
+                errors.append(
+                    {
+                        "id": eid,
+                        "file": rel_file,
+                        "rule": "go_fmt_verb_mismatch",
+                        "message": (
+                            f"Verbos Go fmt divergentes em ordem/quantidade! "
+                            f"Esperado={src_verbs}, Obtido={dst_verbs} | Origem={src!r} -> Tradução={dst!r}"
+                        ),
+                    }
+                )
+            if entry.get("quote") == "`" and "`" in dst:
+                errors.append(
+                    {
+                        "id": eid,
+                        "file": rel_file,
+                        "rule": "unsafe_go_raw_backtick",
+                        "message": f"Raw string Go (`...`) não pode conter crase interna: {dst!r}",
+                    }
+                )
+        elif fmt in {"markup_attr", "yaml", "properties", "shell", "markdown"}:
             if "\n" in dst or "\r" in dst:
                 errors.append(
                     {
@@ -251,6 +287,34 @@ def validate_queue(
                         "file": rel_file,
                         "rule": "unsafe_xml_amp",
                         "message": f"Caractere '&' deve ser escapado como '&amp;' em strings.xml: {dst!r}",
+                    }
+                )
+
+        # 7b. Functional string guardrails
+        if entry.get("needs_review"):
+            reason = entry.get("review_reason", "functional_string")
+            if reason == "single_rune_repeat_invariant" and len(dst) != len(src):
+                errors.append(
+                    {
+                        "id": eid,
+                        "file": rel_file,
+                        "rule": "rune_length_invariant_broken",
+                        "message": (
+                            f"String usada em Repeat mudou de tamanho em runas "
+                            f"(origem={len(src)}, tradução={len(dst)}): {src!r} -> {dst!r}"
+                        ),
+                    }
+                )
+            else:
+                warnings.append(
+                    {
+                        "id": eid,
+                        "file": rel_file,
+                        "rule": "functional_string_needs_review",
+                        "message": (
+                            f"String funcional traduzida ({reason}); confirme compatibilidade em runtime: "
+                            f"{src!r} -> {dst!r}"
+                        ),
                     }
                 )
 

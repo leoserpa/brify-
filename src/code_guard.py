@@ -32,14 +32,11 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from src.applier import (  # noqa: E402
-    _escape_js_string,
-    _escape_markup_attr,
-    _escape_yaml_value,
-    _format_po_msgstr,
-    _format_python_string_literal,
+    format_span_replacement,
     rollback_backup,
 )
 from src.common import load_json, safe_resolve_under, save_json  # noqa: E402
+from src.extractors import verify_go_syntax  # noqa: E402
 from src.scanner import _line_col_to_char_offset  # noqa: E402
 
 
@@ -70,19 +67,7 @@ def _compute_expected_and_spans(
         expected_parts.append(prefix)
         new_cursor += len(prefix)
 
-        dst = entry["translated_text"]
-        if file_format == "po":
-            rep = _format_po_msgstr(dst)
-        elif file_format == "js_locale":
-            rep = _escape_js_string(dst, entry.get("quote", "'"))
-        elif file_format == "yaml":
-            rep = _escape_yaml_value(dst, entry.get("quote", ""))
-        elif file_format == "python_ast":
-            rep = _format_python_string_literal(dst, entry.get("quote", '"'))
-        elif entry.get("format") == "markup_attr":
-            rep = _escape_markup_attr(dst, entry.get("quote", '"'))
-        else:
-            rep = dst
+        rep = format_span_replacement(entry, file_format=file_format)
 
         expected_parts.append(rep)
         orig_spans.add((start, end))
@@ -249,7 +234,19 @@ def audit_code_integrity(
                 violations.extend(v)
                 if not v:
                     proofs.append("json_schema_isomorphic_100pct")
-            elif fmt in {"markup", "po", "android_xml", "js_locale", "yaml", "properties", "python_ast"}:
+            elif fmt in {
+                "markup",
+                "po",
+                "android_xml",
+                "js_locale",
+                "js_code",
+                "go_literal",
+                "markdown",
+                "shell",
+                "yaml",
+                "properties",
+                "python_ast",
+            }:
                 expected_text, orig_spans, new_spans = _compute_expected_and_spans(
                     orig_text, file_entries, file_format=fmt
                 )
@@ -266,6 +263,12 @@ def audit_code_integrity(
                     violations.extend(pv)
                     if not pv:
                         proofs.append("python_ast_isomorphic_100pct")
+                elif fmt == "go_literal":
+                    try:
+                        verify_go_syntax(curr_text)
+                        proofs.append("go_lexical_syntax_verified")
+                    except ValueError as exc:
+                        violations.append(f"Sintaxe Go inválida: {exc}")
                 elif fmt == "android_xml":
                     try:
                         ET.fromstring(curr_text)

@@ -80,7 +80,7 @@ def split_batches(
 
         group = unique_groups.get(src)
         if group is None:
-            unique_groups[src] = {
+            item_obj: dict[str, Any] = {
                 "source_text": src,
                 "translated_text": "",
                 "skip": False,
@@ -89,8 +89,15 @@ def split_batches(
                 "placeholders": entry.get("placeholders", {}),
                 "html_tags": entry.get("html_tags", {}),
             }
+            if entry.get("needs_review"):
+                item_obj["needs_review"] = True
+                item_obj["review_reason"] = entry.get("review_reason", "")
+            unique_groups[src] = item_obj
         else:
             group["occurrences"] += 1
+            if entry.get("needs_review") and not group.get("needs_review"):
+                group["needs_review"] = True
+                group["review_reason"] = entry.get("review_reason", "")
             ctx = entry.get("context", "")
             if ctx and ctx not in group["sample_contexts"] and len(group["sample_contexts"]) < 3:
                 group["sample_contexts"].append(ctx)
@@ -147,6 +154,7 @@ def merge_batches(queue_path: Path, batches_dir: Path) -> dict[str, Any]:
 
     applied_count = 0
     remaining_count = 0
+    prod_translations: dict[str, str] = {}
     for entry in queue.get("entries", []):
         if entry.get("skip"):
             continue
@@ -157,14 +165,29 @@ def merge_batches(queue_path: Path, batches_dir: Path) -> dict[str, Any]:
                 entry["skip"] = True
             else:
                 entry["translated_text"] = dst
+                if not entry.get("is_test"):
+                    prod_translations[src] = dst
             applied_count += 1
-        elif not entry.get("translated_text", "").strip():
+        elif entry.get("translated_text", "").strip():
+            if not entry.get("is_test"):
+                prod_translations[src] = entry["translated_text"]
+        else:
             remaining_count += 1
+
+    # Propagate production translations consistently to matching test entries
+    test_entries_synced = 0
+    for entry in queue.get("entries", []):
+        if entry.get("is_test") and not entry.get("skip"):
+            src = entry["source_text"]
+            if src in prod_translations and entry.get("translated_text") != prod_translations[src]:
+                entry["translated_text"] = prod_translations[src]
+                test_entries_synced += 1
 
     save_json(queue_path, queue)
     return {
         "batches_read": len(batch_paths),
         "entries_updated": applied_count,
+        "test_entries_synced": test_entries_synced,
         "remaining_untranslated": remaining_count,
     }
 

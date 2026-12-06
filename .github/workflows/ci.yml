@@ -76,6 +76,7 @@ jobs:
               "docs/decisions/ADR-002-prioridade-i18n-sobre-ui.md",
               "docs/decisions/ADR-003-certificado-sha256-e-code-guard.md",
               "docs/decisions/ADR-004-stdlib-python-e-lotes.md",
+              "docs/decisions/ADR-005-extratores-fullstack-e-guardrails-funcionais.md",
           ]
           for rel in required:
               p = Path(rel)
