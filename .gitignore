@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+work/translation_queue.json
+work/validation_report.json
+work/integrity_audit.json
+work/batches/
+work/backups/
+.venv/

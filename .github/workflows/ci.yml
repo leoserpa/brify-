@@ -1,0 +1,83 @@
+name: CI — BRify Quality & Integrity
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Validate JSON configuration files
+        run: |
+          python3 -c '
+          import json
+          from pathlib import Path
+          for p in ["config/glossary_pt_br.json", "config/translation_memory.json"]:
+              data = json.loads(Path(p).read_text(encoding="utf-8"))
+              assert isinstance(data, dict), f"{p} must be a JSON object"
+              print(f"[OK] {p}")
+          '
+
+      - name: Check Python syntax (compileall)
+        run: python3 -m compileall -q src tests
+
+      - name: Run automated test suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Smoke-test all CLI entrypoints
+        run: |
+          python3 src/scanner.py --help > /dev/null
+          python3 src/batcher.py --help > /dev/null
+          python3 src/validator.py --help > /dev/null
+          python3 src/applier.py --help > /dev/null
+          python3 src/code_guard.py --help > /dev/null
+          echo "[OK] All 5 CLIs responded cleanly"
+
+      - name: Verify agents, workflow, and documentation presence
+        run: |
+          python3 -c '
+          from pathlib import Path
+          required = [
+              "README.md",
+              "CHANGELOG.md",
+              ".agent/workflows/traduzir-projeto.md",
+              ".agent/agents/01-extrator.md",
+              ".agent/agents/02-tradutor-ptbr.md",
+              ".agent/agents/03-auditor-qa.md",
+              ".agent/agents/04-aplicador.md",
+              ".agent/agents/05-revisor-integridade.md",
+              "docs/decisions/ADR-001-isolamento-fila-json.md",
+              "docs/decisions/ADR-002-prioridade-i18n-sobre-ui.md",
+              "docs/decisions/ADR-003-certificado-sha256-e-code-guard.md",
+              "docs/decisions/ADR-004-stdlib-python-e-lotes.md",
+          ]
+          for rel in required:
+              p = Path(rel)
+              assert p.is_file() and p.stat().st_size > 0, f"Missing or empty: {rel}"
+          print(f"[OK] {len(required)} required agent/doc files verified")
+          '
