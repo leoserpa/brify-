@@ -3,6 +3,9 @@ __pycache__/
 work/translation_queue.json
 work/validation_report.json
 work/integrity_audit.json
+work/visual_audit.json
+work/i18n_wiring_report.json
 work/batches/
 work/backups/
+work/catalogs/
 .venv/

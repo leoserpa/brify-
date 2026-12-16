@@ -27,6 +27,7 @@ from src.common import (  # noqa: E402
     IGNORED_DIRS,
     LOCALE_FILE_RE,
     detect_json_indent,
+    extract_html_code_spans,
     extract_html_tags,
     extract_placeholders,
     has_cjk,
@@ -35,8 +36,10 @@ from src.common import (  # noqa: E402
     sha256_file,
 )
 from src.extractors import (  # noqa: E402
+    extract_css_content_entries,
     extract_go_literal_entries,
     extract_js_ts_code_entries,
+    extract_jsx_expression_entries,
     extract_markdown_entries,
     extract_shell_entries,
 )
@@ -99,7 +102,22 @@ PROPERTIES_KV_RE = re.compile(
     r"""(?m)^([ \t]*[^#!\s=:][^=:\n]*?[ \t]*[=:][ \t]*)(.+?)[ \t]*$"""
 )
 
-# Python Gradio / Streamlit AST allowlists
+# Containers eligible for whole-sentence inline HTML tag context stitching
+STITCH_CONTAINER_TAGS = {
+    "p", "li", "td", "th", "dd", "dt", "figcaption", "blockquote", "summary",
+}
+INLINE_STITCH_TAGS = {
+    "b", "strong", "i", "em", "u", "s", "small", "sub", "sup", "mark",
+    "code", "kbd", "samp", "span", "a", "abbr", "cite", "q", "time", "br",
+}
+
+# Python Web / AI / Desktop UI & CLI AST allowlists
+PY_UI_FRAMEWORKS = {
+    "gradio", "streamlit", "tkinter", "customtkinter",
+    "PyQt5", "PyQt6", "PySide2", "PySide6", "wx", "flet", "nicegui",
+}
+PY_CLI_FRAMEWORKS = {"argparse", "click", "typer", "rich"}
+
 PY_UI_FIRST_ARG_FUNCS = {
     # Streamlit
     "title", "header", "subheader", "caption", "button", "checkbox", "radio",
@@ -108,8 +126,27 @@ PY_UI_FIRST_ARG_FUNCS = {
     "expander", "toggle", "slider", "file_uploader", "download_button",
     # Gradio
     "Button", "Markdown", "Tab", "TabItem", "Accordion",
+    # PyQt / PySide / wx / Desktop
+    "QLabel", "QPushButton", "QCheckBox", "QRadioButton", "QGroupBox", "QAction",
+    "setWindowTitle", "setPlaceholderText", "setToolTip", "setStatusTip",
+    # CustomTkinter
+    "CTkLabel", "CTkButton", "CTkCheckBox",
 }
-PY_UI_KEYWORD_ARGS = {"label", "placeholder", "info", "title", "description", "help"}
+PY_TK_TEXT_KWARG_WIDGETS = {
+    "Label", "Button", "Checkbutton", "Radiobutton", "LabelFrame",
+    "CTkLabel", "CTkButton", "CTkCheckBox", "CTkRadioButton", "CTkEntry",
+}
+PY_TK_DIALOG_FUNCS = {
+    "showinfo", "showwarning", "showerror", "askyesno", "askokcancel", "askretrycancel",
+}
+PY_QT_DIALOG_FUNCS = {"information", "warning", "critical", "question", "about"}
+PY_UI_KEYWORD_ARGS = {
+    "label", "placeholder", "placeholder_text", "info", "title", "description", "help",
+}
+PY_CLI_HELP_FUNCS = {
+    "ArgumentParser", "add_parser", "add_argument",
+    "option", "argument", "command", "Option", "Argument", "Typer",
+}
 
 
 
@@ -509,44 +546,55 @@ def _extract_python_ui_ast_entries(
     content: str,
     rel_file: str,
     entries: list[dict[str, Any]],
+    include_cli: bool = False,
 ) -> None:
     """
-    AST-based zero-regex extractor for Python Gradio / Streamlit UI calls.
-    Extracts ONLY plain string constants passed to known UI widget functions/kwargs.
-    Never touches logic, f-strings, variables, or non-UI files.
+    AST-based zero-regex extractor for Python UI (Gradio, Streamlit, Tkinter, PyQt/PySide)
+    and optional CLI frameworks (argparse, click, typer, rich).
+    Extracts ONLY plain string constants in verified UI/CLI positions.
     """
     try:
         tree = ast.parse(content)
     except SyntaxError:
         return
 
-    # Check if file actually imports gradio or streamlit
     uses_ui_framework = False
+    uses_cli_framework = False
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name.split(".")[0] in {"gradio", "streamlit"}:
+                top = alias.name.split(".")[0]
+                if top in PY_UI_FRAMEWORKS:
                     uses_ui_framework = True
+                if top in PY_CLI_FRAMEWORKS:
+                    uses_cli_framework = True
         elif isinstance(node, ast.ImportFrom) and node.module:
-            if node.module.split(".")[0] in {"gradio", "streamlit"}:
+            top = node.module.split(".")[0]
+            if top in PY_UI_FRAMEWORKS:
                 uses_ui_framework = True
-    if not uses_ui_framework:
+            if top in PY_CLI_FRAMEWORKS:
+                uses_cli_framework = True
+
+    run_cli = include_cli and uses_cli_framework
+    if not uses_ui_framework and not run_cli:
         return
 
-    # Precompute line start character offsets
     line_offsets: list[int] = [0]
     for line in content.splitlines(keepends=True):
         line_offsets.append(line_offsets[-1] + len(line))
 
-    def _add_const_str(node: ast.AST, ctx: str) -> None:
+    seen_spans: set[tuple[int, int]] = set()
+
+    def _add_const_str(node: ast.AST, ctx: str, entry_mode: str = "ui_text") -> None:
         if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
             return
         if node.end_lineno is None or node.end_col_offset is None:
             return
         start = _line_col_to_char_offset(content, line_offsets, node.lineno, node.col_offset)
         end = _line_col_to_char_offset(content, line_offsets, node.end_lineno, node.end_col_offset)
+        if (start, end) in seen_spans:
+            return
         raw_token = content[start:end]
-        # Only plain single-token string literals (no implicit concatenation, no raw/f-strings)
         if not raw_token or raw_token[0] not in ('"', "'"):
             return
         if raw_token.startswith(('"""', "'''")):
@@ -554,10 +602,11 @@ def _extract_python_ui_ast_entries(
         if not is_translatable_human_text(node.value):
             return
 
+        seen_spans.add((start, end))
         entries.append(
             {
                 "file": rel_file,
-                "mode": "ui_text",
+                "mode": entry_mode,
                 "format": "python_ast_str",
                 "quote": raw_token[0],
                 "start": start,
@@ -576,17 +625,44 @@ def _extract_python_ui_ast_entries(
         if not isinstance(node, ast.Call):
             continue
         func_name = ""
+        owner_name = ""
         if isinstance(node.func, ast.Attribute):
             func_name = node.func.attr
+            if isinstance(node.func.value, ast.Name):
+                owner_name = node.func.value.id
         elif isinstance(node.func, ast.Name):
             func_name = node.func.id
 
-        if func_name in PY_UI_FIRST_ARG_FUNCS and node.args:
-            _add_const_str(node.args[0], f"Python UI {func_name}(...)")
+        if uses_ui_framework:
+            if func_name in PY_UI_FIRST_ARG_FUNCS and node.args:
+                _add_const_str(node.args[0], f"Python UI {func_name}(...)")
+            elif func_name in PY_TK_DIALOG_FUNCS:
+                for idx in (0, 1):
+                    if idx < len(node.args):
+                        _add_const_str(node.args[idx], f"Python Dialog {func_name}(arg{idx})")
+            elif owner_name == "QMessageBox" and func_name in PY_QT_DIALOG_FUNCS:
+                for idx in (1, 2):
+                    if idx < len(node.args):
+                        _add_const_str(node.args[idx], f"Python QMessageBox.{func_name}(arg{idx})")
 
-        for kw in node.keywords:
-            if kw.arg in PY_UI_KEYWORD_ARGS:
-                _add_const_str(kw.value, f"Python UI {func_name}({kw.arg}=...)")
+            for kw in node.keywords:
+                if kw.arg in PY_UI_KEYWORD_ARGS:
+                    _add_const_str(kw.value, f"Python UI {func_name}({kw.arg}=...)")
+                elif kw.arg == "text" and func_name in PY_TK_TEXT_KWARG_WIDGETS:
+                    _add_const_str(kw.value, f"Python UI {func_name}(text=...)")
+
+        if run_cli:
+            if func_name in PY_CLI_HELP_FUNCS:
+                for kw in node.keywords:
+                    if kw.arg in {"help", "description", "epilog", "prompt"}:
+                        _add_const_str(kw.value, f"Python CLI {func_name}({kw.arg}=...)", entry_mode="py_cli")
+            elif func_name in {"echo", "secho"} and node.args:
+                _add_const_str(node.args[0], f"Python CLI {func_name}(...)", entry_mode="py_cli")
+            elif func_name == "print" and node.args:
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                    if has_cjk(arg0.value) or (owner_name == "console" and " " in arg0.value.strip()):
+                        _add_const_str(arg0, f"Python CLI {func_name}(...)", entry_mode="py_cli")
 
 
 def _is_valid_ui_tag_name(tag_name: str, is_jsx: bool) -> bool:
@@ -610,9 +686,104 @@ def _looks_like_clean_ui_text(text: str, is_jsx: bool) -> bool:
         return False
     if is_jsx and ("{" in stripped or "}" in stripped):
         return False
-    if stripped.startswith(("(", ")", "]", "[", ".", ",", ":", ";", "?", "!")):
+    if stripped.startswith((")", "]", "[", ".", ",", ":", ";", "?", "!")):
+        return False
+    if stripped.startswith("(") and not (has_cjk(stripped) or ")" in stripped):
         return False
     return True
+
+
+def _find_balanced_jsx_brace(content: str, open_brace_idx: int, limit: int) -> int:
+    """Return index of matching '}' for '{' at open_brace_idx, or -1 if unbalanced."""
+    j = open_brace_idx + 1
+    depth = 1
+    quote_ch: str | None = None
+    while j < limit and depth > 0:
+        c = content[j]
+        if quote_ch:
+            if c == "\\" and j + 1 < limit:
+                j += 2
+                continue
+            if c == quote_ch:
+                quote_ch = None
+            j += 1
+            continue
+        if content.startswith("//", j):
+            nl = content.find("\n", j + 2, limit)
+            j = limit if nl == -1 else nl + 1
+            continue
+        if content.startswith("/*", j):
+            ec = content.find("*/", j + 2, limit)
+            j = limit if ec == -1 else ec + 2
+            continue
+        if c in ('"', "'", "`"):
+            quote_ch = c
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return -1
+
+
+def _try_stitch_inline_container(
+    content: str,
+    body_start: int,
+    range_end: int,
+    tag_name: str,
+    is_jsx: bool,
+) -> tuple[int, int, int] | None:
+    """
+    If <tag_name>...</tag_name> contains inline HTML tags (e.g. <code>, <b>, <span>, <a>),
+    no nested block tags, no JSX {...} expressions, and no translatable safe attributes,
+    return (inner_start, inner_end, after_close_tag_pos) so the entire sentence is
+    translated as a single coherent grammatical unit.
+    """
+    tag_l = tag_name.lower()
+    if tag_l not in STITCH_CONTAINER_TAGS:
+        return None
+
+    close_pat = re.compile(rf"</{re.escape(tag_name)}\s*>", re.IGNORECASE)
+    close_m = close_pat.search(content, body_start, range_end)
+    if not close_m:
+        return None
+
+    raw_inner = content[body_start : close_m.start()]
+    if "<!--" in raw_inner:
+        return None
+    if is_jsx and ("{" in raw_inner or "}" in raw_inner):
+        return None
+
+    # Must contain at least one HTML tag inside, and ALL tags inside must be inline stitchable tags
+    tag_iter = list(re.finditer(r"<(/?)([A-Za-z][A-Za-z0-9_.-]*)([^<>]*?)>", raw_inner))
+    if not tag_iter:
+        return None
+
+    for tm in tag_iter:
+        inner_tag_l = tm.group(2).lower()
+        if inner_tag_l == tag_l or inner_tag_l not in INLINE_STITCH_TAGS:
+            return None
+        attrs_blob = tm.group(3)
+        if attrs_blob:
+            for attr_m in re.finditer(r"([a-zA-Z][a-zA-Z0-9-]*)\s*=", attrs_blob):
+                if attr_m.group(1).lower() in SAFE_UI_ATTRIBUTES:
+                    return None
+
+    # Remove <code>...</code> bodies and inline tags to verify human-translatable prose exists
+    without_code = re.sub(r"<code\b[^>]*>.*?</code>", " ", raw_inner, flags=re.IGNORECASE | re.DOTALL)
+    visible_prose = re.sub(r"<[^<>]+>", " ", without_code).strip()
+    if not _looks_like_clean_ui_text(visible_prose, is_jsx=is_jsx):
+        return None
+
+    lead_ws = len(raw_inner) - len(raw_inner.lstrip())
+    trail_ws = len(raw_inner) - len(raw_inner.rstrip())
+    inner_start = body_start + lead_ws
+    inner_end = close_m.start() - trail_ws
+    if inner_end <= inner_start:
+        return None
+    return inner_start, inner_end, close_m.end()
 
 
 def _extract_ui_markup_entries(
@@ -632,9 +803,52 @@ def _extract_ui_markup_entries(
     else:
         scan_ranges.append((0, len(content)))
 
+    def _capture_following_text(pos: int, range_end: int, tag_label: str) -> int:
+        text_start = pos
+        while pos < range_end and content[pos] != "<":
+            if is_jsx and content[pos] in "{}":
+                break
+            pos += 1
+        text_end = pos
+
+        if text_end > text_start and text_end < range_end and content[text_end] in "<{":
+            segment = content[text_start:text_end]
+            leading_ws = len(segment) - len(segment.lstrip())
+            trailing_ws = len(segment) - len(segment.rstrip())
+            inner_start = text_start + leading_ws
+            inner_end = text_end - trailing_ws
+            if inner_start < inner_end and (
+                content[inner_start] in ",;:"
+                or content[inner_start : inner_start + 2] in (". ", ".\n", ".\t")
+            ):
+                inner_start += 1
+                while inner_start < inner_end and content[inner_start] in " \t\r\n":
+                    inner_start += 1
+            if inner_end > inner_start:
+                inner_text = content[inner_start:inner_end]
+                if _looks_like_clean_ui_text(inner_text, is_jsx=is_jsx):
+                    entries.append(
+                        {
+                            "file": rel_file,
+                            "mode": "ui_text",
+                            "format": "markup_text",
+                            "tag": tag_label,
+                            "start": inner_start,
+                            "end": inner_end,
+                            "context": f"Texto dentro de <{tag_label}>",
+                            "source_text": inner_text,
+                            "translated_text": "",
+                            "skip": False,
+                            "placeholders": dict(extract_placeholders(inner_text)),
+                            "html_tags": dict(extract_html_tags(inner_text)),
+                        }
+                    )
+        return pos
+
     for range_start, range_end in scan_ranges:
         i = range_start
         skip_tag_stack: list[str] = []
+        ui_tag_stack: list[str] = []
         last_open_tag: str | None = None
 
         while i < range_end:
@@ -654,6 +868,23 @@ def _extract_ui_markup_entries(
                     continue
 
             ch = content[i]
+
+            # Inside an active JSX UI tag, extract ternary/fallback string branches from {expr}
+            # and resume capturing trailing text after '}'!
+            if is_jsx and not skip_tag_stack and ui_tag_stack and ch == "{":
+                close_b = _find_balanced_jsx_brace(content, i, range_end)
+                if close_b != -1:
+                    extract_jsx_expression_entries(
+                        content,
+                        i + 1,
+                        close_b,
+                        rel_file,
+                        f"JSX expr em <{ui_tag_stack[-1]}>",
+                        entries,
+                    )
+                    i = close_b + 1
+                    i = _capture_following_text(i, range_end, ui_tag_stack[-1])
+                    continue
 
             if is_jsx and not skip_tag_stack and ch in ('"', "'", "`"):
                 prev_idx = i - 1
@@ -680,10 +911,18 @@ def _extract_ui_markup_entries(
                     close_m = re.match(r"</([A-Za-z][A-Za-z0-9_.-]*)\s*>", content[i:range_end])
                     if close_m:
                         tag_l = close_m.group(1).lower()
-                        if skip_tag_stack and skip_tag_stack[-1] == tag_l:
-                            skip_tag_stack.pop()
+                        if skip_tag_stack:
+                            if skip_tag_stack[-1] == tag_l:
+                                skip_tag_stack.pop()
+                        else:
+                            for idx in range(len(ui_tag_stack) - 1, -1, -1):
+                                if ui_tag_stack[idx].lower() == tag_l:
+                                    del ui_tag_stack[idx:]
+                                    break
                         last_open_tag = None
                         i += close_m.end()
+                        if not skip_tag_stack and ui_tag_stack:
+                            i = _capture_following_text(i, range_end, ui_tag_stack[-1])
                         continue
                     i += 1
                     continue
@@ -706,6 +945,7 @@ def _extract_ui_markup_entries(
                 tag_end = -1
                 self_closing = False
                 tag_attrs: list[tuple[str, int, int, str]] = []
+                jsx_expr_attrs: list[tuple[str, int, int]] = []
 
                 while j < range_end:
                     cj = content[j]
@@ -745,7 +985,7 @@ def _extract_ui_markup_entries(
                         break
 
                     attr_m = re.match(
-                        r'([a-zA-Z][a-zA-Z0-9-]*)\s*=\s*(["\'])((?:\\.|(?!\2)[^\\\n])*)\2',
+                        r"""([a-zA-Z][a-zA-Z0-9-]*)\s*=\s*(["'])((?:\\.|(?!\2)[^\\\n])*)\2""",
                         content[j:range_end],
                     )
                     if attr_m and (j == i + tag_head.end() or content[j - 1].isspace()):
@@ -757,6 +997,21 @@ def _extract_ui_markup_entries(
                             tag_attrs.append((attr_name, val_start, val_end, attr_quote))
                         j += attr_m.end()
                         continue
+
+                    if is_jsx:
+                        expr_attr_m = re.match(
+                            r"([a-zA-Z][a-zA-Z0-9-]*)\s*=\s*\{",
+                            content[j:range_end],
+                        )
+                        if expr_attr_m and (j == i + tag_head.end() or content[j - 1].isspace()):
+                            attr_name = expr_attr_m.group(1)
+                            open_b = j + expr_attr_m.end() - 1
+                            close_b = _find_balanced_jsx_brace(content, open_b, range_end)
+                            if close_b != -1:
+                                if attr_name.lower() in SAFE_UI_ATTRIBUTES:
+                                    jsx_expr_attrs.append((attr_name, open_b + 1, close_b))
+                                j = close_b + 1
+                                continue
 
                     j += 1
 
@@ -796,11 +1051,54 @@ def _extract_ui_markup_entries(
                                     "html_tags": dict(extract_html_tags(raw_val)),
                                 }
                             )
+                    for attr_name, expr_s, expr_e in jsx_expr_attrs:
+                        extract_jsx_expression_entries(
+                            content,
+                            expr_s,
+                            expr_e,
+                            rel_file,
+                            f"<{tag_name} {attr_name}={{...}}>",
+                            entries,
+                        )
 
                 if tag_lower in SKIP_INNER_TEXT_TAGS and not self_closing:
                     skip_tag_stack.append(tag_lower)
                     last_open_tag = None
-                elif not self_closing and _is_valid_ui_tag_name(tag_name, is_jsx=is_jsx):
+                    i = tag_end + 1
+                    continue
+
+                if not self_closing and _is_valid_ui_tag_name(tag_name, is_jsx=is_jsx):
+                    # Try whole-sentence inline tag stitching before falling back to segmented capture
+                    stitched = _try_stitch_inline_container(
+                        content, tag_end + 1, range_end, tag_name, is_jsx=is_jsx
+                    )
+                    if stitched is not None:
+                        s_start, s_end, after_close = stitched
+                        s_text = content[s_start:s_end]
+                        entries.append(
+                            {
+                                "file": rel_file,
+                                "mode": "ui_text",
+                                "format": "markup_text",
+                                "tag": tag_name,
+                                "stitched_inline": True,
+                                "start": s_start,
+                                "end": s_end,
+                                "context": f"Frase com tags inline em <{tag_name}>",
+                                "source_text": s_text,
+                                "translated_text": "",
+                                "skip": False,
+                                "placeholders": dict(extract_placeholders(s_text)),
+                                "html_tags": dict(extract_html_tags(s_text)),
+                                "html_code_spans": dict(extract_html_code_spans(s_text)),
+                            }
+                        )
+                        i = after_close
+                        if not skip_tag_stack and ui_tag_stack:
+                            i = _capture_following_text(i, range_end, ui_tag_stack[-1])
+                        continue
+
+                    ui_tag_stack.append(tag_name)
                     last_open_tag = tag_name
                 else:
                     last_open_tag = None
@@ -808,38 +1106,7 @@ def _extract_ui_markup_entries(
                 i = tag_end + 1
 
                 if last_open_tag and not skip_tag_stack:
-                    text_start = i
-                    while i < range_end and content[i] != "<":
-                        if is_jsx and content[i] in "{}":
-                            break
-                        i += 1
-                    text_end = i
-
-                    if text_end > text_start and text_end < range_end and content[text_end] in "<{":
-                        segment = content[text_start:text_end]
-                        leading_ws = len(segment) - len(segment.lstrip())
-                        trailing_ws = len(segment) - len(segment.rstrip())
-                        inner_start = text_start + leading_ws
-                        inner_end = text_end - trailing_ws
-                        if inner_end > inner_start:
-                            inner_text = content[inner_start:inner_end]
-                            if _looks_like_clean_ui_text(inner_text, is_jsx=is_jsx):
-                                entries.append(
-                                    {
-                                        "file": rel_file,
-                                        "mode": "ui_text",
-                                        "format": "markup_text",
-                                        "tag": last_open_tag,
-                                        "start": inner_start,
-                                        "end": inner_end,
-                                        "context": f"Texto dentro de <{last_open_tag}>",
-                                        "source_text": inner_text,
-                                        "translated_text": "",
-                                        "skip": False,
-                                        "placeholders": dict(extract_placeholders(inner_text)),
-                                        "html_tags": dict(extract_html_tags(inner_text)),
-                                    }
-                                )
+                    i = _capture_following_text(i, range_end, last_open_tag)
                     last_open_tag = None
                 continue
 
@@ -856,6 +1123,8 @@ def scan_project(
     include_scripts: bool = False,
     include_tests: bool = False,
     include_locales: bool = False,
+    include_css: bool = False,
+    include_py_cli: bool = False,
 ) -> dict[str, Any]:
     project_root = project_root.resolve()
     if not project_root.is_dir():
@@ -866,6 +1135,10 @@ def scan_project(
         include_docs = True
         include_scripts = True
         include_locales = True
+        include_css = True
+        include_py_cli = True
+    if include_code:
+        include_py_cli = True
 
     all_files = _walk_project_files(project_root)
 
@@ -918,6 +1191,7 @@ def scan_project(
         if f.suffix.lower() == ".md" and f.name.upper() != "CHANGELOG.MD"
     ]
     sh_files = [f for f in all_files if f.suffix.lower() == ".sh"]
+    css_files = [f for f in all_files if f.suffix.lower() == ".css"]
 
     run_i18n = mode in {"i18n", "all", "fullstack"} or (mode == "auto" and has_i18n)
     run_ui = mode in {"ui", "all", "fullstack"} or (mode == "auto" and not has_i18n)
@@ -1037,12 +1311,11 @@ def scan_project(
 
         for f in py_files:
             rel = f.relative_to(project_root).as_posix()
-            try:
-                raw = f.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
                 continue
             before = len(entries)
-            _extract_python_ui_ast_entries(raw, rel, entries)
+            _extract_python_ui_ast_entries(raw, rel, entries, include_cli=include_py_cli)
             if len(entries) > before:
                 files_meta[rel] = {
                     "sha256": sha256_file(f),
@@ -1050,7 +1323,53 @@ def scan_project(
                     "mode": "ui_text",
                 }
 
+    if include_py_cli and not run_ui:
+        for f in py_files:
+            rel = f.relative_to(project_root).as_posix()
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
+                continue
+            before = len(entries)
+            _extract_python_ui_ast_entries(raw, rel, entries, include_cli=True)
+            if len(entries) > before:
+                files_meta[rel] = {
+                    "sha256": sha256_file(f),
+                    "format": "python_ast",
+                    "mode": "py_cli",
+                }
+
     if include_code:
+        for f in ui_files:
+            if f.suffix.lower() not in {".html", ".htm", ".vue", ".svelte"}:
+                continue
+            rel = f.relative_to(project_root).as_posix()
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
+                continue
+            for sm in re.finditer(r"<script\b[^>]*>(.*?)</script>", raw, re.IGNORECASE | re.DOTALL):
+                script_body = sm.group(1)
+                script_offset = sm.start(1)
+                temp_entries: list[dict[str, Any]] = []
+                extract_js_ts_code_entries(
+                    script_body,
+                    rel,
+                    temp_entries,
+                    existing_spans=None,
+                    include_locales=include_locales,
+                )
+                for te in temp_entries:
+                    te["start"] += script_offset
+                    te["end"] += script_offset
+                    te["mode"] = "ui_text" if f.suffix.lower() in {".html", ".htm"} else "js_code"
+                    te["context"] = f"{f.suffix.upper().lstrip('.')} <script>: {te.get('context', '')}"
+                    entries.append(te)
+                if temp_entries and rel not in files_meta:
+                    files_meta[rel] = {
+                        "sha256": sha256_file(f),
+                        "format": "markup",
+                        "mode": "ui_text",
+                    }
+
         for f in js_ts_code_files:
             rel = f.relative_to(project_root).as_posix()
             raw = _read_utf8_safe(f, rel)
@@ -1115,6 +1434,38 @@ def scan_project(
                     "mode": "script",
                 }
 
+    if include_css:
+        for f in ui_files:
+            if f.suffix.lower() not in {".html", ".htm", ".vue", ".svelte"}:
+                continue
+            rel = f.relative_to(project_root).as_posix()
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
+                continue
+            before = len(entries)
+            for stm in re.finditer(r"<style\b[^>]*>(.*?)</style>", raw, re.IGNORECASE | re.DOTALL):
+                extract_css_content_entries(stm.group(1), rel, entries, base_offset=stm.start(1))
+            if len(entries) > before and rel not in files_meta:
+                files_meta[rel] = {
+                    "sha256": sha256_file(f),
+                    "format": "markup",
+                    "mode": "ui_text",
+                }
+
+        for f in css_files:
+            rel = f.relative_to(project_root).as_posix()
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
+                continue
+            before = len(entries)
+            extract_css_content_entries(raw, rel, entries, base_offset=0)
+            if len(entries) > before and rel not in files_meta:
+                files_meta[rel] = {
+                    "sha256": sha256_file(f),
+                    "format": "css",
+                    "mode": "ui_text",
+                }
+
     for idx, entry in enumerate(entries, start=1):
         entry["id"] = f"T{idx:05d}"
 
@@ -1136,7 +1487,7 @@ def scan_project(
             "unique_texts": unique_count,
             "i18n_entries": sum(1 for e in entries if e["mode"] == "i18n"),
             "ui_text_entries": sum(1 for e in entries if e["mode"] == "ui_text"),
-            "code_entries": sum(1 for e in entries if e["mode"] in {"js_code", "js_test", "go_code", "go_test"}),
+            "code_entries": sum(1 for e in entries if e["mode"] in {"js_code", "js_test", "go_code", "go_test", "py_cli"}),
             "docs_entries": sum(1 for e in entries if e["mode"] == "docs"),
             "script_entries": sum(1 for e in entries if e["mode"] == "script"),
             "locale_entries": sum(1 for e in entries if e["mode"] == "locale"),
@@ -1179,6 +1530,8 @@ def main() -> int:
     parser.add_argument("--include-scripts", action="store_true", help="Inclui mensagens de scripts Shell (.sh)")
     parser.add_argument("--include-tests", action="store_true", help="Inclui arquivos de teste (*_test.go, *.test.*)")
     parser.add_argument("--include-locales", action="store_true", help="Detecta locales zh-CN/en-US para troca para pt-BR")
+    parser.add_argument("--include-css", action="store_true", help="Inclui textos legíveis em CSS content: \"...\"")
+    parser.add_argument("--include-py-cli", action="store_true", help="Inclui mensagens CLI Python (argparse/click/typer/rich) via AST")
     args = parser.parse_args()
 
     queue = scan_project(
@@ -1191,6 +1544,8 @@ def main() -> int:
         include_scripts=args.include_scripts,
         include_tests=args.include_tests,
         include_locales=args.include_locales,
+        include_css=args.include_css,
+        include_py_cli=args.include_py_cli,
     )
     s = queue["summary"]
     print(f"[EXTRATOR] Projeto analisado (SOMENTE LEITURA): {queue['project_root']}")

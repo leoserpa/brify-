@@ -167,7 +167,7 @@ def format_span_replacement(entry: dict[str, Any], file_format: str) -> str:
     entry_fmt = entry.get("format", file_format)
     if file_format == "po" or entry_fmt == "po":
         return _format_po_msgstr(dst)
-    if entry_fmt == "js_locale":
+    if entry_fmt in {"js_locale", "css_content"}:
         return _escape_js_string(dst, entry.get("quote", "'"))
     if entry_fmt == "js_code":
         return _format_js_code_token(dst, entry.get("quote", '"'), entry.get("token_kind", "string"))
@@ -175,7 +175,7 @@ def format_span_replacement(entry: dict[str, Any], file_format: str) -> str:
         return _format_go_string_literal(dst, entry.get("quote", '"'))
     if entry_fmt == "yaml":
         return _escape_yaml_value(dst, entry.get("quote", ""))
-    if file_format == "python_ast" or entry_fmt in {"python_ast", "python_ui_str"}:
+    if file_format == "python_ast" or entry_fmt in {"python_ast", "python_ui_str", "python_ast_str"}:
         return _format_python_string_literal(dst, entry.get("quote", '"'))
     if entry_fmt == "markup_attr":
         return _escape_markup_attr(dst, entry.get("quote", '"'))
@@ -264,7 +264,7 @@ def _apply_span_entries(
         prev_end = end
 
         entry_fmt = entry.get("format", file_format)
-        if file_format == "python_ast" or entry_fmt in {"python_ast", "python_ui_str", "go_literal", "js_code"}:
+        if file_format == "python_ast" or entry_fmt in {"python_ast", "python_ui_str", "python_ast_str", "go_literal", "js_code"}:
             actual = raw_content[start:end]
             expected_raw = entry.get("raw_token")
             if actual != expected_raw:
@@ -274,7 +274,8 @@ def _apply_span_entries(
                 )
         elif file_format != "po":
             actual = raw_content[start:end]
-            if actual != entry["source_text"]:
+            expected_span = entry.get("raw_inner", entry["source_text"]) if entry_fmt == "css_content" else entry["source_text"]
+            if actual != expected_span:
                 raise SafetyError(
                     f"Divergência exata no span [{start}:{end}] de {entry['file']} ({entry['id']}): "
                     f"esperado {entry['source_text']!r}, encontrado {actual!r}"
@@ -383,6 +384,7 @@ def build_planned_changes(
             "yaml",
             "properties",
             "python_ast",
+            "css",
         }:
             new_content = _apply_span_entries(raw_content, file_entries, file_format=fmt)
             if fmt in {"js_locale", "yaml"} and i18n_mode == "create-pt-br":

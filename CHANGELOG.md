@@ -2,6 +2,20 @@
 
 Todas as mudanças relevantes deste projeto são documentadas neste arquivo.
 
+## [0.5.0] - 2026-12-16
+### Added
+- **Context Stitching para HTML Inline** em `src/scanner.py` e trava `html_code_span_mismatch` em `src/validator.py`, permitindo traduzir frases completas com `<code>`, `<b>`, `<span>` e `<a>` sem alterar caminhos ou comandos técnicos dentro de `<code>...</code>`.
+- **Agente 06 — Auditor Visual DOM & CSS** (`src/visual_guard.py` e `.agent/agents/06-auditor-visual.md`): detecção somente-leitura de colisão real de texto entre irmãos (`sibling_text_overlap` via `Range.getBoundingClientRect()` no Chrome/Chromium Headless), corte por overflow (`text_overflow_clipped`), CJK visível e fallback estático CSS (`narrow_fixed_grid_column`, `untranslated_css_content_cjk`).
+- **Extração profunda JSX/Vue/CSS e Python Desktop/CLI**: suporte a ternários/fallbacks em expressões JSX `{...}`, tokenização recursiva de `${...}` em template literals JS/TS, exclusão automática de chaves `t("...")`/`$t("...")`, extração opt-in de CSS `content: "..."` (`--include-css`) e suporte `ast` Python para `tkinter`, `customtkinter`, `PyQt5/6`, `PySide2/6`, `wx`, `flet`, `nicegui`, `argparse`, `click`, `typer` e `rich` (`--include-py-cli`).
+- **Inspetor de Registro i18n** (`src/i18n_inspector.py`): diagnóstico somente-leitura de `i18next`, `react-i18next`, `next-intl`, `vue-i18n`, etc., indicando se `pt-BR` está registrado e recomendando `--i18n-mode in-place` vs `create-pt-br`.
+- **Modo de Tradução Incremental** em `src/batcher.py`: catálogos por projeto (`work/catalogs/<slug>.json`) e `--previous-queue` para reaproveitar 100% de parágrafos longos, placeholders, HTML inline e decisões `skip` entre versões upstream.
+- **CLI Unificada** (`src/cli.py`) com os subcomandos `scan`, `inspect-i18n`, `split`, `merge`, `validate`, `apply`, `rollback`, `guard`, `visual` e `learn`.
+- Suíte de testes `tests/test_v050_features.py` e registro arquitetural `docs/decisions/ADR-006-context-stitching-visual-guard-incremental.md`.
+
+### Fixed
+- Ajuste em `PLACEHOLDER_RE` (`src/common.py`) com lookbehind `(?<!\d)` e remoção de espaço nas flags `printf`, eliminando falso positivo em porcentagens seguidas de palavras iniciadas por especificador (ex.: `"78% desde 2022"`).
+- Captura de cláusulas de texto após expressões JSX `{expr}` iniciadas por pontuação (ex.: `<p>Welcome {user}, review your project</p>`) em `src/scanner.py`.
+
 ## [0.4.0] - 2026-12-06
 ### Added
 - Novo módulo `src/extractors.py` em Python stdlib puro com extratores léxicos para código JS/TS (incluindo template literals e locales `zh-CN`/`en-US` → `pt-BR`), literais Go (`"..."` e `` `...` ``), Markdown (preservando frontmatter YAML e blocos de código) e scripts Shell (`.sh`).

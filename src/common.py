@@ -64,13 +64,16 @@ PLACEHOLDER_RE = re.compile(
     r"\{\{[^{}]+\}\}"              # Mustache / vue-i18n / i18next: {{count}}
     r"|\$\{[^{}]+\}"               # JS template literal: ${name}
     r"|%\([a-zA-Z0-9_]+\)[#0\- +]?\d*(?:\.\d+)?[diouxXeEfFgGcrs]"  # Python %(name)s
-    r"|%(?:\d+\$)?[#0\- +]?\d*(?:\.\d+)?[diouxXeEfFgGcrs]"         # printf %s, %d, %1$s
+    r"|(?<!\d)%(?:\d+\$)?[#0\-+]?\d*(?:\.\d+)?[diouxXeEfFgGcrs]"  # printf %s, %d, %1$s
     r"|\{[a-zA-Z0-9_.-]+(?:,[^{}]+)?\}"                            # ICU / format {name}, {0}
     r"|\$[1-9]\d*"                                                 # Positional $1, $2
 )
 
 # HTML / XML tags like <b>, </b>, <br/>, <a href="...">
 HTML_TAG_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]*?)?/?>")
+
+# Exact <code>...</code> spans whose inner code must remain untouched inside stitched HTML
+HTML_CODE_SPAN_RE = re.compile(r"<code\b[^>]*>.*?</code>", re.IGNORECASE | re.DOTALL)
 
 # Markdown inline code spans like `npm install`
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
@@ -119,6 +122,10 @@ def extract_placeholders(text: str) -> Counter[str]:
 
 def extract_html_tags(text: str) -> Counter[str]:
     return Counter(HTML_TAG_RE.findall(text))
+
+
+def extract_html_code_spans(text: str) -> Counter[str]:
+    return Counter(HTML_CODE_SPAN_RE.findall(text))
 
 
 def extract_inline_code(text: str) -> Counter[str]:

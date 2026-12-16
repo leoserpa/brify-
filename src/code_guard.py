@@ -246,6 +246,7 @@ def audit_code_integrity(
                 "yaml",
                 "properties",
                 "python_ast",
+                "css",
             }:
                 expected_text, orig_spans, new_spans = _compute_expected_and_spans(
                     orig_text, file_entries, file_format=fmt

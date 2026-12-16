@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
-Deduplicador, Loteador e Memória de Tradução — src/batcher.py
+Deduplicador, Loteador, Modo Incremental e Memória de Tradução — src/batcher.py
 
-Permite traduzir projetos grandes com 100% de consistência:
-  - split: aplica memória de tradução + glossário, deduplica textos repetidos e divide em lotes pequenos
-  - merge: aplica cada tradução única de volta em TODAS as ocorrências da fila
-  - learn: salva novas traduções validadas na memória persistente para futuros projetos
+Permite traduzir projetos grandes e atualizações de versão (v1.0 -> v1.1) com 100% de consistência:
+  - split: aplica catálogo incremental do projeto + memória + glossário, deduplica e divide em lotes
+  - merge: aplica cada tradução única de volta em TODAS as ocorrências da fila (incluindo testes)
+  - learn: salva frases curtas na memória global e 100% das traduções no catálogo incremental do projeto
 """
 
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -20,12 +21,32 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from src.common import (  # noqa: E402
+    extract_html_code_spans,
     extract_html_tags,
+    extract_inline_code,
     extract_placeholders,
     load_json,
     save_json,
     sha256_file,
 )
+from src.extractors import extract_go_fmt_verbs  # noqa: E402
+
+
+def _project_slug(project_root: str) -> str:
+    raw_name = Path(project_root).name.lower().strip() or "project"
+    base = re.sub(r"[-_](?:main|master|dev|v?\d+(?:\.\d+)*)$", "", raw_name)
+    slug = re.sub(r"[^a-z0-9_-]+", "-", base).strip("-")
+    return slug or "project"
+
+
+def _is_structurally_compatible(src: str, dst: str) -> bool:
+    return (
+        extract_placeholders(src) == extract_placeholders(dst)
+        and extract_html_tags(src) == extract_html_tags(dst)
+        and extract_html_code_spans(src) == extract_html_code_spans(dst)
+        and extract_inline_code(src) == extract_inline_code(dst)
+        and extract_go_fmt_verbs(src) == extract_go_fmt_verbs(dst)
+    )
 
 
 def _load_memory_map(glossary_path: Path, memory_path: Path) -> dict[str, str]:
@@ -43,20 +64,65 @@ def _load_memory_map(glossary_path: Path, memory_path: Path) -> dict[str, str]:
     return merged
 
 
+def _load_incremental_maps(
+    project_root: str,
+    previous_queue_path: Path | None,
+    catalog_dir: Path | None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Return (contextual_map, exact_text_map) from project catalog and/or previous queue."""
+    ctx_map: dict[str, dict[str, Any]] = {}
+    txt_map: dict[str, dict[str, Any]] = {}
+
+    if catalog_dir is not None and project_root:
+        cat_path = catalog_dir / f"{_project_slug(project_root)}.json"
+        if cat_path.is_file():
+            cat = load_json(cat_path)
+            for k, rec in cat.get("contextual", {}).items():
+                if isinstance(rec, dict):
+                    ctx_map[k] = rec
+            for k, rec in cat.get("by_text", {}).items():
+                if isinstance(rec, dict):
+                    txt_map[k] = rec
+
+    if previous_queue_path is not None and previous_queue_path.is_file():
+        prev_q = load_json(previous_queue_path)
+        for e in prev_q.get("entries", []):
+            src = e.get("source_text", "")
+            dst = e.get("translated_text", "")
+            skip = bool(e.get("skip", False))
+            if not src:
+                continue
+            if not skip and not (isinstance(dst, str) and dst.strip()):
+                continue
+            rec = {"translated_text": dst, "skip": skip}
+            ckey = f"{e.get('file', '')}::{e.get('context', '')}::{src}"
+            ctx_map[ckey] = rec
+            if not skip:
+                txt_map[src] = rec
+
+    return ctx_map, txt_map
+
+
 def split_batches(
     queue_path: Path,
     batches_dir: Path,
     glossary_path: Path,
     memory_path: Path,
     batch_size: int = 60,
+    previous_queue_path: Path | None = None,
+    catalog_dir: Path | None = None,
 ) -> dict[str, Any]:
     if not queue_path.is_file():
         raise FileNotFoundError(f"Fila de tradução não encontrada: {queue_path}")
 
     queue = load_json(queue_path)
     memory_map = _load_memory_map(glossary_path, memory_path)
+    ctx_inc_map, txt_inc_map = _load_incremental_maps(
+        queue.get("project_root", ""), previous_queue_path, catalog_dir
+    )
 
     memory_hits = 0
+    incremental_hits = 0
     unique_groups: dict[str, dict[str, Any]] = {}
 
     for entry in queue.get("entries", []):
@@ -66,13 +132,25 @@ def split_batches(
         if entry.get("translated_text", "").strip():
             continue
 
-        # Try exact match from Translation Memory / Preferred Glossary
+        # 1. Incremental match (contextual first, then exact text across the project)
+        ckey = f"{entry.get('file', '')}::{entry.get('context', '')}::{src}"
+        inc_rec = ctx_inc_map.get(ckey) or (None if entry.get("needs_review") else txt_inc_map.get(src))
+        if inc_rec is not None:
+            if inc_rec.get("skip") is True and ckey in ctx_inc_map:
+                entry["skip"] = True
+                entry["from_incremental"] = True
+                incremental_hits += 1
+                continue
+            inc_dst = inc_rec.get("translated_text", "")
+            if isinstance(inc_dst, str) and inc_dst.strip() and _is_structurally_compatible(src, inc_dst):
+                entry["translated_text"] = inc_dst
+                entry["from_incremental"] = True
+                incremental_hits += 1
+                continue
+
+        # 2. Exact match from global Translation Memory / Preferred Glossary
         mem_val = memory_map.get(src)
-        if (
-            mem_val
-            and extract_placeholders(src) == extract_placeholders(mem_val)
-            and extract_html_tags(src) == extract_html_tags(mem_val)
-        ):
+        if mem_val and _is_structurally_compatible(src, mem_val):
             entry["translated_text"] = mem_val
             entry["from_memory"] = True
             memory_hits += 1
@@ -102,10 +180,8 @@ def split_batches(
             if ctx and ctx not in group["sample_contexts"] and len(group["sample_contexts"]) < 3:
                 group["sample_contexts"].append(ctx)
 
-    # Save queue updated with memory hits
     save_json(queue_path, queue)
 
-    # Clean old batch files and generate fresh batches
     batches_dir.mkdir(parents=True, exist_ok=True)
     for old in batches_dir.glob("batch_*.json"):
         old.unlink()
@@ -129,6 +205,7 @@ def split_batches(
     return {
         "total_entries": len(queue.get("entries", [])),
         "memory_hits": memory_hits,
+        "incremental_hits": incremental_hits,
         "unique_to_translate": len(unique_list),
         "batch_count": len(batch_files),
         "batch_files": batch_files,
@@ -174,7 +251,6 @@ def merge_batches(queue_path: Path, batches_dir: Path) -> dict[str, Any]:
         else:
             remaining_count += 1
 
-    # Propagate production translations consistently to matching test entries
     test_entries_synced = 0
     for entry in queue.get("entries", []):
         if entry.get("is_test") and not entry.get("skip"):
@@ -196,6 +272,7 @@ def learn_memory(
     queue_path: Path,
     report_path: Path,
     memory_path: Path,
+    catalog_dir: Path | None = None,
 ) -> dict[str, Any]:
     if not queue_path.is_file():
         raise FileNotFoundError(f"Fila de tradução não encontrada: {queue_path}")
@@ -217,12 +294,44 @@ def learn_memory(
 
     entries_map: dict[str, str] = mem_doc.setdefault("entries", {})
     added = 0
+
+    catalog_saved = 0
+    cat_path: Path | None = None
+    cat_doc: dict[str, Any] = {}
+    if catalog_dir is not None and queue.get("project_root"):
+        slug = _project_slug(queue["project_root"])
+        cat_path = catalog_dir / f"{slug}.json"
+        if cat_path.is_file():
+            cat_doc = load_json(cat_path)
+        else:
+            cat_doc = {
+                "version": "1.0",
+                "project_slug": slug,
+                "contextual": {},
+                "by_text": {},
+            }
+
     for entry in queue.get("entries", []):
-        if entry.get("skip"):
+        src_raw = entry.get("source_text", "")
+        dst_raw = entry.get("translated_text", "")
+        is_skip = bool(entry.get("skip", False))
+
+        if cat_path is not None and src_raw:
+            ckey = f"{entry.get('file', '')}::{entry.get('context', '')}::{src_raw}"
+            if is_skip:
+                cat_doc.setdefault("contextual", {})[ckey] = {"translated_text": "", "skip": True}
+                catalog_saved += 1
+            elif isinstance(dst_raw, str) and dst_raw.strip():
+                rec = {"translated_text": dst_raw, "skip": False}
+                cat_doc.setdefault("contextual", {})[ckey] = rec
+                if not entry.get("needs_review"):
+                    cat_doc.setdefault("by_text", {})[src_raw] = rec
+                catalog_saved += 1
+
+        if is_skip:
             continue
-        src = entry.get("source_text", "").strip()
-        dst = entry.get("translated_text", "").strip()
-        # Only store clean, short/medium reusable UI phrases without HTML/placeholders
+        src = src_raw.strip()
+        dst = dst_raw.strip() if isinstance(dst_raw, str) else ""
         if not src or not dst or len(src) > 80:
             continue
         if extract_placeholders(src) or extract_html_tags(src):
@@ -232,38 +341,74 @@ def learn_memory(
             added += 1
 
     save_json(memory_path, mem_doc)
-    return {"added": added, "total_memory_entries": len(entries_map)}
+    if cat_path is not None:
+        save_json(cat_path, cat_doc)
+
+    return {
+        "added": added,
+        "total_memory_entries": len(entries_map),
+        "catalog_saved_entries": catalog_saved,
+        "catalog_path": str(cat_path) if cat_path else "",
+    }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Deduplicador, loteador e memória de tradução PT-BR."
+        description="Deduplicador, loteador, modo incremental e memória de tradução PT-BR."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_split = sub.add_parser("split", help="Aplica memória, deduplica e gera lotes em work/batches/")
+    p_split = sub.add_parser("split", help="Aplica catálogo incremental + memória, deduplica e gera lotes")
     p_split.add_argument("--queue", type=Path, default=ROOT_DIR / "work" / "translation_queue.json")
     p_split.add_argument("--batches-dir", type=Path, default=ROOT_DIR / "work" / "batches")
     p_split.add_argument("--glossary", type=Path, default=ROOT_DIR / "config" / "glossary_pt_br.json")
     p_split.add_argument("--memory", type=Path, default=ROOT_DIR / "config" / "translation_memory.json")
     p_split.add_argument("--batch-size", type=int, default=60)
+    p_split.add_argument(
+        "--previous-queue",
+        type=Path,
+        default=None,
+        help="Fila validada de versão anterior (v1.0) para reaproveitamento incremental na v1.1",
+    )
+    p_split.add_argument(
+        "--catalog-dir",
+        type=Path,
+        default=ROOT_DIR / "work" / "catalogs",
+        help="Diretório de catálogos incrementais por projeto",
+    )
+    p_split.add_argument(
+        "--no-incremental",
+        action="store_true",
+        help="Ignora o catálogo incremental do projeto durante o split",
+    )
 
     p_merge = sub.add_parser("merge", help="Mescla os lotes traduzidos de volta para a fila principal")
     p_merge.add_argument("--queue", type=Path, default=ROOT_DIR / "work" / "translation_queue.json")
     p_merge.add_argument("--batches-dir", type=Path, default=ROOT_DIR / "work" / "batches")
 
-    p_learn = sub.add_parser("learn", help="Salva novas traduções validadas na memória persistente")
+    p_learn = sub.add_parser("learn", help="Salva novas traduções validadas na memória global e catálogo incremental")
     p_learn.add_argument("--queue", type=Path, default=ROOT_DIR / "work" / "translation_queue.json")
     p_learn.add_argument("--report", type=Path, default=ROOT_DIR / "work" / "validation_report.json")
     p_learn.add_argument("--memory", type=Path, default=ROOT_DIR / "config" / "translation_memory.json")
+    p_learn.add_argument("--catalog-dir", type=Path, default=ROOT_DIR / "work" / "catalogs")
 
     args = parser.parse_args()
 
     if args.command == "split":
-        res = split_batches(args.queue, args.batches_dir, args.glossary, args.memory, args.batch_size)
+        cat_dir = None if args.no_incremental else args.catalog_dir
+        res = split_batches(
+            args.queue,
+            args.batches_dir,
+            args.glossary,
+            args.memory,
+            args.batch_size,
+            previous_queue_path=args.previous_queue,
+            catalog_dir=cat_dir,
+        )
         print(
             f"[BATCHER] Entradas totais: {res['total_entries']} | "
-            f"Preenchidas pela memória: {res['memory_hits']} | "
+            f"Incremental: {res['incremental_hits']} | "
+            f"Memória global: {res['memory_hits']} | "
             f"Textos únicos restantes: {res['unique_to_translate']} | "
             f"Lotes criados: {res['batch_count']}"
         )
@@ -277,10 +422,10 @@ def main() -> int:
         )
         return 0
     if args.command == "learn":
-        res = learn_memory(args.queue, args.report, args.memory)
+        res = learn_memory(args.queue, args.report, args.memory, catalog_dir=args.catalog_dir)
         print(
-            f"[BATCHER] Memória atualizada: +{res['added']} novas entradas "
-            f"(total armazenado: {res['total_memory_entries']})"
+            f"[BATCHER] Memória global: +{res['added']} novas entradas (total: {res['total_memory_entries']}) | "
+            f"Catálogo incremental salvo: {res['catalog_saved_entries']} entradas"
         )
         return 0
     return 1

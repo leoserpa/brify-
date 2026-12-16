@@ -52,12 +52,16 @@ jobs:
 
       - name: Smoke-test all CLI entrypoints
         run: |
+          python3 src/cli.py --help > /dev/null
+          python3 src/cli.py --version > /dev/null
           python3 src/scanner.py --help > /dev/null
           python3 src/batcher.py --help > /dev/null
           python3 src/validator.py --help > /dev/null
           python3 src/applier.py --help > /dev/null
           python3 src/code_guard.py --help > /dev/null
-          echo "[OK] All 5 CLIs responded cleanly"
+          python3 src/visual_guard.py --help > /dev/null
+          python3 src/i18n_inspector.py --help > /dev/null
+          echo "[OK] All 8 CLIs responded cleanly"
 
       - name: Verify agents, workflow, and documentation presence
         run: |
@@ -72,11 +76,13 @@ jobs:
               ".agent/agents/03-auditor-qa.md",
               ".agent/agents/04-aplicador.md",
               ".agent/agents/05-revisor-integridade.md",
+              ".agent/agents/06-auditor-visual.md",
               "docs/decisions/ADR-001-isolamento-fila-json.md",
               "docs/decisions/ADR-002-prioridade-i18n-sobre-ui.md",
               "docs/decisions/ADR-003-certificado-sha256-e-code-guard.md",
               "docs/decisions/ADR-004-stdlib-python-e-lotes.md",
               "docs/decisions/ADR-005-extratores-fullstack-e-guardrails-funcionais.md",
+              "docs/decisions/ADR-006-context-stitching-visual-guard-incremental.md",
           ]
           for rel in required:
               p = Path(rel)

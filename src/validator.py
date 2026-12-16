@@ -26,6 +26,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from src.common import (  # noqa: E402
     CJK_RE,
+    extract_html_code_spans,
     extract_html_tags,
     extract_inline_code,
     extract_placeholders,
@@ -195,6 +196,22 @@ def validate_queue(
                 }
             )
 
+        # 4b. Exact <code>...</code> inner code preservation inside stitched HTML
+        src_hcode = extract_html_code_spans(src)
+        dst_hcode = extract_html_code_spans(dst)
+        if src_hcode != dst_hcode:
+            errors.append(
+                {
+                    "id": eid,
+                    "file": rel_file,
+                    "rule": "html_code_span_mismatch",
+                    "message": (
+                        f"Conteúdo de <code>...</code> alterado! "
+                        f"Esperado={dict(src_hcode)}, Obtido={dict(dst_hcode)}"
+                    ),
+                }
+            )
+
         # 5. Exact inline markdown code preservation
         src_code = extract_inline_code(src)
         dst_code = extract_inline_code(dst)
@@ -260,7 +277,7 @@ def validate_queue(
                         "message": f"Raw string Go (`...`) não pode conter crase interna: {dst!r}",
                     }
                 )
-        elif fmt in {"markup_attr", "yaml", "properties", "shell", "markdown"}:
+        elif fmt in {"markup_attr", "yaml", "properties", "shell", "markdown", "css_content"}:
             if "\n" in dst or "\r" in dst:
                 errors.append(
                     {
@@ -348,6 +365,30 @@ def validate_queue(
                         "message": (
                             f"Tradução muito longa para elemento curto de UI ({len(dst.strip())} chars vs "
                             f"largura base {src_width:.1f}): {src!r} -> {dst!r}"
+                        ),
+                    }
+                )
+
+    # 10. Check HTML files for narrow fixed-width CSS grid columns that may overlap translated labels
+    narrow_grid_re = re.compile(r"grid-template-columns\s*:\s*(\d+)px\s+1fr", re.IGNORECASE)
+    for rel_file, meta in files_meta.items():
+        if meta.get("format") != "markup" or not rel_file.lower().endswith((".html", ".htm")):
+            continue
+        full_path = project_root / rel_file
+        if not full_path.is_file():
+            continue
+        html_raw = full_path.read_text(encoding="utf-8", errors="ignore")
+        for m in narrow_grid_re.finditer(html_raw):
+            px = int(m.group(1))
+            if px < 60:
+                warnings.append(
+                    {
+                        "id": "LAYOUT",
+                        "file": rel_file,
+                        "rule": "narrow_fixed_grid_column",
+                        "message": (
+                            f"CSS 'grid-template-columns: {px}px 1fr' pode causar sobreposição de rótulos "
+                            f"em PT-BR; considere usar 'minmax({px}px, max-content) 1fr'."
                         ),
                     }
                 )

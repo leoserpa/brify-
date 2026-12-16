@@ -49,6 +49,16 @@ _JS_HUMAN_CTX_RE = re.compile(
 _JS_SKIP_PROP_RE = re.compile(
     r"\b(?:className|class|id|key|name|type|href|src|path|url|route|method|icon|variant|size|color|role|aria-controls|data-[a-z-]+)\s*[:=]\s*$"
 )
+_I18N_KEY_CALL_RE = re.compile(
+    r"(?:\buseTranslations|\bi18n\.t|\$t|(?<![A-Za-z0-9_.$])t)\s*\(\s*$"
+)
+_JSX_EXPR_UI_OP_RE = re.compile(r"(?:\?|:(?!:)|\|\||\?\?|&&)\s*$")
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_CSS_CONTENT_PROP_RE = re.compile(
+    r"""\bcontent\s*:\s*(["'])((?:\\.|(?!\1)[^\\\n])+)\1""",
+    re.IGNORECASE,
+)
+_CSS_ICON_ESCAPE_RE = re.compile(r"^\\[0-9a-fA-F]{2,6}$")
 
 # Shell human-facing commands
 _SH_MSG_RE = re.compile(
@@ -324,13 +334,19 @@ def scan_js_ts_tokens(text: str) -> list[tuple[str, int, int, str]]:
                     kind = "template_middle" if has_expr else "template_head"
                     tokens.append((kind, seg_start, j + 2, text[seg_start : j + 2]))
                     has_expr = True
-                    # Skip balanced braces inside ${...}
+                    # Find balanced '}' for ${...} and recursively tokenize inner expression
                     j += 2
+                    expr_start = j
                     depth = 1
                     while j < n and depth > 0:
                         ec = text[j]
-                        if ec == "\\":
-                            j += 2
+                        if ec == "/" and j + 1 < n and text[j + 1] == "/":
+                            nl = text.find("\n", j + 2)
+                            j = n if nl == -1 else nl + 1
+                            continue
+                        if ec == "/" and j + 1 < n and text[j + 1] == "*":
+                            end_c = text.find("*/", j + 2)
+                            j = n if end_c == -1 else end_c + 2
                             continue
                         if ec in ('"', "'"):
                             eq = ec
@@ -342,11 +358,33 @@ def scan_js_ts_tokens(text: str) -> list[tuple[str, int, int, str]]:
                                     j += 1
                             j += 1
                             continue
+                        if ec == "`":
+                            j += 1
+                            tdepth = 0
+                            while j < n:
+                                tc = text[j]
+                                if tc == "\\":
+                                    j += 2
+                                    continue
+                                if tc == "`" and tdepth == 0:
+                                    j += 1
+                                    break
+                                if tc == "$" and j + 1 < n and text[j + 1] == "{":
+                                    tdepth += 1
+                                    j += 2
+                                    continue
+                                if tc == "}" and tdepth > 0:
+                                    tdepth -= 1
+                                j += 1
+                            continue
                         if ec == "{":
                             depth += 1
                         elif ec == "}":
                             depth -= 1
                             if depth == 0:
+                                expr_end = j
+                                for sk, ss, se, sraw in scan_js_ts_tokens(text[expr_start:expr_end]):
+                                    tokens.append((sk, expr_start + ss, expr_start + se, sraw))
                                 seg_start = j
                                 j += 1
                                 break
@@ -442,7 +480,7 @@ def extract_js_ts_code_entries(
         if not decoded.strip():
             continue
 
-        if _JS_SKIP_PROP_RE.search(prefix):
+        if _JS_SKIP_PROP_RE.search(prefix) or _I18N_KEY_CALL_RE.search(prefix):
             continue
 
         # Extract if CJK OR if inside an explicit human-UI property/toast context
@@ -597,3 +635,117 @@ def extract_shell_entries(
                     "html_tags": dict(extract_html_tags(val)),
                 }
             )
+
+
+def extract_jsx_expression_entries(
+    full_content: str,
+    expr_start: int,
+    expr_end: int,
+    rel_file: str,
+    context_label: str,
+    entries: list[dict[str, Any]],
+) -> None:
+    """Extract safe UI string branches (ternary ?/:, fallback ||/??/&&, or CJK) inside a JSX {...} expression."""
+    expr_slice = full_content[expr_start:expr_end]
+    tokens = scan_js_ts_tokens(expr_slice)
+
+    for kind, sub_s, sub_e, raw in tokens:
+        if kind != "string":
+            continue
+        abs_s = expr_start + sub_s
+        abs_e = expr_start + sub_e
+        local_prefix = expr_slice[:sub_s]
+        local_suffix = expr_slice[sub_e:].lstrip()
+
+        # Never touch i18n keys (`t("...")`), comparisons (`x === "foo"`), or object keys (`{ key: ... }`)
+        if _I18N_KEY_CALL_RE.search(local_prefix) or _JS_SKIP_PROP_RE.search(local_prefix):
+            continue
+        if _COMPARISON_CTX_RE.search(local_prefix) or local_suffix.startswith(("===", "!==", "==", "!=")):
+            continue
+        needs_review, _, auto_skip = _detect_functional_context(
+            full_content, abs_s, abs_e, _decode_js_string(raw), raw
+        )
+        if needs_review or auto_skip:
+            continue
+
+        decoded = _decode_js_string(raw)
+        if not is_translatable_human_text(decoded):
+            continue
+
+        # Accept CJK, explicit human props (`label: "..."`), or ternary/logical branches (`? "..." : "..."`, `|| "..."`)
+        stripped_expr = expr_slice.strip()
+        is_branch = (
+            has_cjk(decoded)
+            or bool(_JSX_EXPR_UI_OP_RE.search(local_prefix))
+            or local_suffix.startswith(("?", ":"))
+            or _JS_HUMAN_CTX_RE.search(local_prefix)
+            or stripped_expr == raw
+        )
+        if not is_branch:
+            continue
+
+        line_no = full_content.count("\n", 0, abs_s) + 1
+        entries.append(
+            {
+                "file": rel_file,
+                "mode": "ui_text",
+                "format": "js_code",
+                "quote": raw[0],
+                "token_kind": "string",
+                "start": abs_s,
+                "end": abs_e,
+                "raw_token": raw,
+                "context": f"{context_label} em {rel_file}:{line_no}",
+                "source_text": decoded,
+                "translated_text": "",
+                "skip": False,
+                "placeholders": dict(extract_placeholders(decoded)),
+                "html_tags": dict(extract_html_tags(decoded)),
+            }
+        )
+
+
+def extract_css_content_entries(
+    css_text: str,
+    rel_file: str,
+    entries: list[dict[str, Any]],
+    base_offset: int = 0,
+) -> None:
+    """Extract human-facing CSS `content: "..."` pseudo-element strings while skipping icons & comments."""
+    comment_spans = [m.span() for m in _CSS_COMMENT_RE.finditer(css_text)]
+
+    def _in_comment(pos: int) -> bool:
+        return any(cs <= pos < ce for cs, ce in comment_spans)
+
+    for m in _CSS_CONTENT_PROP_RE.finditer(css_text):
+        if _in_comment(m.start()):
+            continue
+        quote = m.group(1)
+        raw_val = m.group(2)
+        if _CSS_ICON_ESCAPE_RE.match(raw_val.strip()):
+            continue
+        decoded = _decode_js_string(f"{quote}{raw_val}{quote}")
+        if not is_translatable_human_text(decoded):
+            continue
+
+        val_start, val_end = m.span(2)
+        abs_s = base_offset + val_start
+        abs_e = base_offset + val_end
+        entries.append(
+            {
+                "file": rel_file,
+                "mode": "ui_text",
+                "format": "css_content",
+                "quote": quote,
+                "raw_inner": raw_val,
+                "start": abs_s,
+                "end": abs_e,
+                "context": f"CSS content em {rel_file}",
+                "source_text": decoded,
+                "translated_text": "",
+                "skip": False,
+                "placeholders": dict(extract_placeholders(decoded)),
+                "html_tags": dict(extract_html_tags(decoded)),
+            }
+        )
+

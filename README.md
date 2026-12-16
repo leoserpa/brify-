@@ -1,52 +1,57 @@
-# BRify (Tradutor Seguro de Software PT-BR)
+# BRify (Tradutor Cirúrgico de Software para PT-BR)
 
-Automação para traduzir projetos baixados do GitHub (chinês, inglês, japonês e outros idiomas) para **Português do Brasil (PT-BR)** — desde a **interface gráfica (UI/i18n)** até o modo **fullstack** (código JS/TS, backend Go, documentação Markdown e scripts Shell) — preservando termos técnicos consolidados em inglês (*Login, Dashboard, API, Token, Deploy*) e garantindo que **nenhuma lógica de código seja alterada**.
+Automação em Python 3 stdlib puro para traduzir projetos baixados do GitHub (chinês, coreano, japonês, inglês e outros idiomas) para **Português do Brasil (PT-BR)** — cobrindo interfaces **UI/i18n**, **HTML com tags inline**, **JSX/TSX/Vue/Svelte**, **Python Desktop & CLI (AST)**, **CSS `content:`**, **backend Go**, **Markdown** e **scripts Shell** — preservando termos técnicos consolidados (*Login, Dashboard, API, Token, Deploy*), auditando **colisões visuais no DOM** e provando matematicamente que **nenhuma lógica de código foi alterada**.
 
 ## Quick Start
 
-1. Pré-requisito: Python 3.10+ (nenhuma dependência externa via `pip` ou `npm` é necessária).
+1. Pré-requisito: **Python 3.10+** (zero dependências externas via `pip` ou `npm`; Chrome/Chromium opcional para auditoria visual DOM headless).
 2. Pelo Antigravity, execute o workflow informando a pasta do projeto baixado:
    ```text
    /traduzir-projeto /caminho/para/o/projeto-baixado
    ```
-3. Para rodar manualmente pelo terminal:
+3. Para rodar manualmente pela **CLI Unificada** (`src/cli.py`):
    ```bash
-   python3 src/scanner.py /caminho/do/projeto
-   python3 src/batcher.py split --batch-size 60
+   python3 src/cli.py inspect-i18n /caminho/do/projeto
+   python3 src/cli.py scan /caminho/do/projeto
+   python3 src/cli.py split --batch-size 60
    # (traduza work/batches/batch_*.json)
-   python3 src/batcher.py merge
-   python3 src/validator.py --strict-glossary
-   python3 src/applier.py --dry-run
-   python3 src/applier.py --apply
-   python3 src/code_guard.py --auto-rollback
-   python3 src/batcher.py learn
+   python3 src/cli.py merge
+   python3 src/cli.py validate --strict-glossary
+   python3 src/cli.py apply --dry-run
+   python3 src/cli.py apply --apply
+   python3 src/cli.py guard --auto-rollback
+   python3 src/cli.py visual
+   python3 src/cli.py learn
    ```
 
 ## Commands
 
 | Comando | Descrição |
 | :--- | :--- |
-| `python3 src/scanner.py <dir>` | Escaneia UI/i18n em modo somente leitura e gera `work/translation_queue.json` (use `--mode fullstack` para incluir código JS/TS, Go, Markdown, `.sh` e locales) |
-| `python3 src/scanner.py <dir> --include-code --include-tests` | Inclui strings de código JS/TS e Go junto com sincronização automática de testes |
-| `python3 src/batcher.py split` | Aplica `config/translation_memory.json`, deduplica e cria lotes em `work/batches/` |
-| `python3 src/batcher.py merge` | Mescla os lotes traduzidos de volta para `work/translation_queue.json` |
-| `python3 src/validator.py --strict-glossary` | Valida placeholders, tags HTML, CJK residual, glossário e gera certificado SHA-256 |
+| `python3 src/cli.py --help` | Ponto de entrada unificado para todos os 10 subcomandos do BRify (`v0.5.0`) |
+| `python3 src/i18n_inspector.py <dir>` | Inspeciona bibliotecas i18n (`i18next`, `next-intl`, `vue-i18n`, etc.), verifica se `pt-BR` está registrado e recomenda `in-place` vs `create-pt-br` |
+| `python3 src/scanner.py <dir>` | Escaneia UI/i18n em modo somente leitura com *Context Stitching* para HTML inline e expressões JSX `{...}` (use `--mode fullstack`, `--include-css` ou `--include-py-cli` conforme necessário) |
+| `python3 src/batcher.py split` | Reaproveita o Catálogo Incremental do projeto (`work/catalogs/`) + `config/translation_memory.json`, deduplica e cria lotes em `work/batches/` |
+| `python3 src/batcher.py merge` | Mescla os lotes traduzidos de volta para `work/translation_queue.json` (sincronizando testes automaticamente) |
+| `python3 src/validator.py --strict-glossary` | Valida placeholders, tags HTML, trava interna `<code>...</code>`, CJK residual, glossário, grids estreitos e gera certificado SHA-256 |
 | `python3 src/applier.py --dry-run` | Exibe o diff completo sem modificar nenhum arquivo |
-| `python3 src/applier.py --apply` | Cria backup SHA-256, aplica cirurgicamente e verifica integridade (suporta `--verify-cmd`) |
+| `python3 src/applier.py --apply` | Cria backup SHA-256, aplica cirurgicamente e verifica integridade com auto-rollback (suporta `--verify-cmd`) |
 | `python3 src/applier.py --rollback` | Restaura os arquivos originais byte a byte a partir do backup |
-| `python3 src/code_guard.py --auto-rollback` | Audita backup vs resultado final e prova que 0 bytes de código foram alterados |
-| `python3 src/batcher.py learn` | Salva novas traduções validadas em `config/translation_memory.json` |
+| `python3 src/code_guard.py --auto-rollback` | Audita backup vs resultado final e prova que 0 bytes de lógica/código foram alterados |
+| `python3 src/visual_guard.py` | Audita sobreposição real de texto no DOM (`Range.getBoundingClientRect()` via Chrome Headless), cortes por overflow e CSS estático |
+| `python3 src/batcher.py learn` | Salva traduções validadas na Memória Global e no Catálogo Incremental do projeto |
 | `python3 -m unittest discover -s tests -v` | Executa toda a suíte de testes automatizados |
 
 ## Architecture
 
-O projeto opera em **5 agentes especializados** (`.agent/agents/`) orquestrados pelo workflow [traduzir-projeto.md](.agent/workflows/traduzir-projeto.md):
+O projeto opera em **6 agentes especializados** (`.agent/agents/`) orquestrados pelo workflow [traduzir-projeto.md](.agent/workflows/traduzir-projeto.md):
 
-1. **Agente 01 — Extrator** ([01-extrator.md](.agent/agents/01-extrator.md)): leitura pura (`src/scanner.py` + `src/batcher.py split`).
+1. **Agente 01 — Extrator** ([01-extrator.md](.agent/agents/01-extrator.md)): leitura pura (`src/i18n_inspector.py` + `src/scanner.py` + `src/batcher.py split`).
 2. **Agente 02 — Tradutor PT-BR** ([02-tradutor-ptbr.md](.agent/agents/02-tradutor-ptbr.md)): traduz somente lotes JSON seguindo `config/glossary_pt_br.json`.
-3. **Agente 03 — Auditor QA** ([03-auditor-qa.md](.agent/agents/03-auditor-qa.md)): valida regras estruturais e emite certificado SHA-256 (`src/validator.py`).
+3. **Agente 03 — Auditor QA** ([03-auditor-qa.md](.agent/agents/03-auditor-qa.md)): valida regras estruturais, trava spans `<code>` e emite certificado SHA-256 (`src/validator.py`).
 4. **Agente 04 — Aplicador** ([04-aplicador.md](.agent/agents/04-aplicador.md)): aplica com backup atômico e auto-rollback (`src/applier.py`).
-5. **Agente 05 — Revisor de Integridade** ([05-revisor-integridade.md](.agent/agents/05-revisor-integridade.md)): audita o resultado final (`src/code_guard.py`).
+5. **Agente 05 — Revisor de Integridade** ([05-revisor-integridade.md](.agent/agents/05-revisor-integridade.md)): prova matematicamente isomorfismo de schema/AST/bytes (`src/code_guard.py`).
+6. **Agente 06 — Auditor Visual DOM & CSS** ([06-auditor-visual.md](.agent/agents/06-auditor-visual.md)): detecta textos sobrepostos, cortes e CJK visível no DOM renderizado (`src/visual_guard.py`).
 
 ### Architecture Decision Records (ADRs)
 
@@ -55,9 +60,10 @@ O projeto opera em **5 agentes especializados** (`.agent/agents/`) orquestrados 
 - [ADR-003: Certificado SHA-256, Auto-Rollback e Revisor Matemático de Integridade](docs/decisions/ADR-003-certificado-sha256-e-code-guard.md)
 - [ADR-004: Zero Dependências Externas (Python 3 Stdlib) e Deduplicação em Lotes](docs/decisions/ADR-004-stdlib-python-e-lotes.md)
 - [ADR-005: Extratores Fullstack em Stdlib e Guardrails para Strings Funcionais](docs/decisions/ADR-005-extratores-fullstack-e-guardrails-funcionais.md)
+- [ADR-006: Context Stitching Inline, Auditoria Visual DOM Headless e Catálogos Incrementais](docs/decisions/ADR-006-context-stitching-visual-guard-incremental.md)
 
 ## Contributing & Documentation Rules
 
 - Mudanças arquiteturais significativas devem gerar um novo ADR em `docs/decisions/` (nunca apague ADRs antigos; use `Superseded by ADR-XXX` quando substituir uma decisão).
-- Atualize o [CHANGELOG.md](CHANGELOG.md) adicionando entradas datadas para novas funcionalidades ou correções.
-- Qualquer alteração nos scripts em `src/` deve manter 100% de aprovação na suíte completa (`tests/test_pipeline.py` e `tests/test_fullstack_v2.py`).
+- Atualize o [CHANGELOG.md](CHANGELOG.md) adicionando entradas datadas no topo para novas funcionalidades ou correções.
+- Qualquer alteração nos scripts em `src/` deve manter 100% de aprovação na suíte completa (`tests/test_pipeline.py`, `tests/test_fullstack_v2.py` e `tests/test_v050_features.py`).
