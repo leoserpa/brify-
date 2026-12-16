@@ -41,6 +41,9 @@ from src.extractors import (  # noqa: E402
     extract_js_ts_code_entries,
     extract_jsx_expression_entries,
     extract_markdown_entries,
+    extract_qt_ui_entries,
+    extract_resx_entries,
+    extract_rust_entries,
     extract_shell_entries,
 )
 
@@ -179,8 +182,8 @@ def _is_portuguese_file(path: Path) -> bool:
     stem = path.stem
     if PORTUGUESE_LOCALE_RE.match(stem):
         return True
-    # e.g. messages_pt_BR.properties or locales/pt-BR/common.json
-    if re.search(r"[_-]pt([_-](BR|PT))?$", stem, re.IGNORECASE):
+    # e.g. messages_pt_BR.properties, Strings.pt-BR.resx, or locales/pt-BR/common.json
+    if re.search(r"[._-]pt([_-](BR|PT))?$", stem, re.IGNORECASE):
         return True
     if any(PORTUGUESE_LOCALE_RE.match(p) for p in path.parent.parts):
         return True
@@ -1113,6 +1116,41 @@ def _extract_ui_markup_entries(
             i += 1
 
 
+def _choose_preferred_resx_files(resx_files: list[Path], source_lang: str | None) -> list[Path]:
+    if not resx_files:
+        return []
+    if source_lang and source_lang.lower() == "all":
+        return resx_files
+
+    grouped: dict[tuple[Path, str], list[tuple[str, Path]]] = {}
+    for f in resx_files:
+        m = re.match(r"^(.+)\.([A-Za-z]{2}(?:[-_][A-Za-z]{2,4})?)$", f.stem)
+        if m and LOCALE_FILE_RE.match(m.group(2)):
+            base_name, loc = m.group(1), m.group(2).lower().replace("_", "-")
+        else:
+            base_name, loc = f.stem, ""
+        grouped.setdefault((f.parent, base_name), []).append((loc, f))
+
+    priority = ["", "en", "en-us", "en-gb", "zh-cn", "zh", "ko", "ja", "es"]
+    selected: list[Path] = []
+    for _, items in sorted(grouped.items(), key=lambda kv: (str(kv[0][0]), kv[0][1])):
+        by_loc = {loc: fp for loc, fp in items}
+        if source_lang:
+            want = source_lang.lower().replace("_", "-")
+            for loc, fp in items:
+                if loc == want or loc.startswith(want + "-"):
+                    selected.append(fp)
+                    break
+            continue
+        chosen = None
+        for pref in priority:
+            if pref in by_loc:
+                chosen = by_loc[pref]
+                break
+        selected.append(chosen or items[0][1])
+    return selected
+
+
 def scan_project(
     project_root: Path,
     output_path: Path,
@@ -1158,6 +1196,8 @@ def scan_project(
         f for f in all_files
         if f.name == "strings.xml" and not PORTUGUESE_LOCALE_RE.search(f.parent.name.replace("values-", ""))
     ]
+    raw_resx_files = [f for f in all_files if f.suffix.lower() == ".resx" and not _is_portuguese_file(f)]
+    resx_files = _choose_preferred_resx_files(raw_resx_files, source_lang)
     has_i18n = bool(
         i18n_json_files
         or i18n_yaml_files
@@ -1165,12 +1205,19 @@ def scan_project(
         or i18n_properties_files
         or po_files
         or android_xml_files
+        or resx_files
     )
 
-    # Level 2 (UI hardcoded) discovery
+    # Level 2 (UI hardcoded & Desktop UI) discovery
     ui_exts = {".html", ".htm", ".vue", ".svelte", ".jsx", ".tsx"}
     ui_files = [f for f in all_files if f.suffix.lower() in ui_exts]
+    qt_ui_files = [f for f in all_files if f.suffix.lower() == ".ui"]
     py_files = [f for f in all_files if f.suffix.lower() == ".py"]
+    rust_files = [
+        f for f in all_files
+        if f.suffix.lower() == ".rs"
+        and (include_tests or ("tests" not in f.relative_to(project_root).parts and not f.name.endswith("_test.rs")))
+    ]
 
     # Level 3 (Fullstack code / docs / scripts) discovery
     js_ts_code_exts = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
@@ -1290,6 +1337,20 @@ def scan_project(
                     "mode": "i18n",
                 }
 
+        for f in resx_files:
+            rel = f.relative_to(project_root).as_posix()
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
+                continue
+            before = len(entries)
+            extract_resx_entries(raw, rel, entries)
+            if len(entries) > before:
+                files_meta[rel] = {
+                    "sha256": sha256_file(f),
+                    "format": "resx",
+                    "mode": "i18n",
+                }
+
     if run_ui:
         for f in ui_files:
             rel = f.relative_to(project_root).as_posix()
@@ -1321,6 +1382,41 @@ def scan_project(
                     "sha256": sha256_file(f),
                     "format": "python_ast",
                     "mode": "ui_text",
+                }
+
+        for f in qt_ui_files:
+            rel = f.relative_to(project_root).as_posix()
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
+                continue
+            before = len(entries)
+            extract_qt_ui_entries(raw, rel, entries)
+            if len(entries) > before:
+                files_meta[rel] = {
+                    "sha256": sha256_file(f),
+                    "format": "qt_ui",
+                    "mode": "ui_text",
+                }
+
+        for f in rust_files:
+            rel = f.relative_to(project_root).as_posix()
+            raw = _read_utf8_safe(f, rel)
+            if raw is None:
+                continue
+            is_rs_test = "tests" in f.relative_to(project_root).parts or f.name.endswith("_test.rs")
+            before = len(entries)
+            extract_rust_entries(
+                raw,
+                rel,
+                entries,
+                include_cli_code=include_code,
+                is_test_file=is_rs_test,
+            )
+            if len(entries) > before:
+                files_meta[rel] = {
+                    "sha256": sha256_file(f),
+                    "format": "rust_literal",
+                    "mode": "ui_text" if not include_code else "rust_code",
                 }
 
     if include_py_cli and not run_ui:
@@ -1403,6 +1499,28 @@ def scan_project(
                     "format": "go_literal",
                     "mode": "go_code",
                 }
+
+        if not run_ui:
+            for f in rust_files:
+                rel = f.relative_to(project_root).as_posix()
+                raw = _read_utf8_safe(f, rel)
+                if raw is None:
+                    continue
+                is_rs_test = "tests" in f.relative_to(project_root).parts or f.name.endswith("_test.rs")
+                before = len(entries)
+                extract_rust_entries(
+                    raw,
+                    rel,
+                    entries,
+                    include_cli_code=True,
+                    is_test_file=is_rs_test,
+                )
+                if len(entries) > before:
+                    files_meta[rel] = {
+                        "sha256": sha256_file(f),
+                        "format": "rust_literal",
+                        "mode": "rust_code",
+                    }
 
     if include_docs:
         for f in md_files:
@@ -1487,7 +1605,7 @@ def scan_project(
             "unique_texts": unique_count,
             "i18n_entries": sum(1 for e in entries if e["mode"] == "i18n"),
             "ui_text_entries": sum(1 for e in entries if e["mode"] == "ui_text"),
-            "code_entries": sum(1 for e in entries if e["mode"] in {"js_code", "js_test", "go_code", "go_test", "py_cli"}),
+            "code_entries": sum(1 for e in entries if e["mode"] in {"js_code", "js_test", "go_code", "go_test", "py_cli", "rust_code", "rust_test"}),
             "docs_entries": sum(1 for e in entries if e["mode"] == "docs"),
             "script_entries": sum(1 for e in entries if e["mode"] == "script"),
             "locale_entries": sum(1 for e in entries if e["mode"] == "locale"),

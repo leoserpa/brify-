@@ -2,6 +2,25 @@
 
 Todas as mudanças relevantes deste projeto são documentadas neste arquivo.
 
+## [0.6.0] - 2026-12-16
+### Added
+- **Extrator Qt Designer `.ui` XML** (`extract_qt_ui_entries` em `src/extractors.py`): extrai `<string>...</string>` em interfaces C++/PyQt/PySide ignorando `notr="true"`, `styleSheet`, `shortcut` e `objectName`, com round-trip de entidades XML (`&amp;File`), validação de placeholders `%1`/`%2` e verificação `ET.fromstring` no `applier.py` e no `code_guard.py`.
+- **Extrator `.NET` / C# `.resx` XML** (`extract_resx_entries` em `src/extractors.py`): suporte Nível 1 (`i18n`) para WinForms/WPF/MAUI/Blazor ignorando `<resheader>`, objetos binários (`mimetype`/`type`) e bindings `>>...`, suportando `--i18n-mode in-place` e `create-pt-br` (`Strings.zh-CN.resx` → `Strings.pt-BR.resx`).
+- **Extrator Léxico Rust Desktop & CLI** (`scan_rust_tokens`, `extract_rust_entries` e `verify_rust_syntax` em `src/extractors.py`): suporte a comentários de bloco aninhados, lifetimes (`'a`, `'static`) vs literais `char` (`'{'`, `'''`), raw identifiers (`r#type`) e raw strings (`r#"..."#`), extraindo widgets `egui`/`iced`/`tauri` e mensagens `clap`/`thiserror`/`println!` com bloqueio `rust_raw_delimiter_collision` em `src/validator.py`.
+- **Separação entre Memória Global e Local** em `src/batcher.py`: `learn` grava por padrão em `work/local_memory.json` (ignorada pelo Git) e exige `--promote-global` para alterar `config/translation_memory.json`.
+- Novos placeholders em `PLACEHOLDER_RE` (`src/common.py`): `{}` e `{:?}`/`{:.2}` (Rust), `{0:N2}` (C#/.NET) e `%1`/`%2` (Qt `QString::arg`).
+- Suíte `tests/test_v060_improvements.py` e decisão arquitetural `docs/decisions/ADR-007-higiene-tm-e-ecossistemas-nativos-rust-qt-resx.md`.
+
+### Changed
+- `config/translation_memory.json` higienizada para conter exclusivamente 123 rótulos universais de interface (`zh-CN`, `en`, `ko` e `ja`), removendo frases específicas de projetos testados anteriormente.
+- `.github/workflows/ci.yml` atualizado para `actions/checkout@v7` e `actions/setup-python@v7` (compatíveis nativamente com Node.js 24 no GitHub Actions).
+
+### Fixed
+- **Correções da auditoria Open Code Review (`v0.6.0`)**:
+  - Contenção `safe_resolve_under` aplicada na inspeção de CSS Grid de `src/validator.py` e na resolução pós-escrita de `src/applier.py` (incluindo revalidação em disco para `.ui`, `.resx` e `.rs`).
+  - Escape automático de `${` não escapado em segmentos estáticos de template literals JS/TS (`_escape_js_template_chunk` em `src/applier.py`), prevenindo injeção acidental de expressões JS.
+  - Proteção contra quebra de linha em strings malformadas dentro de `${...}` em `scan_js_ts_tokens` (`src/extractors.py`), escape HTML de `<base href>` e remoção de import não utilizado em `src/visual_guard.py`.
+
 ## [0.5.0] - 2026-12-16
 ### Added
 - **Context Stitching para HTML Inline** em `src/scanner.py` e trava `html_code_span_mismatch` em `src/validator.py`, permitindo traduzir frases completas com `<code>`, `<b>`, `<span>` e `<a>` sem alterar caminhos ou comandos técnicos dentro de `<code>...</code>`.

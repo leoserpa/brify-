@@ -32,6 +32,7 @@ from src.common import (  # noqa: E402
     extract_placeholders,
     has_cjk,
     load_json,
+    safe_resolve_under,
     save_json,
     sha256_file,
 )
@@ -109,9 +110,20 @@ def validate_queue(
     project_root = Path(queue.get("project_root", ""))
     files_meta: dict[str, dict[str, Any]] = queue.get("files", {})
 
-    # 1. Verify target files have not changed since scanning
+    # 1. Verify target files are strictly inside project_root and have not changed since scanning
     for rel_file, meta in files_meta.items():
-        full_path = project_root / rel_file
+        try:
+            full_path = safe_resolve_under(project_root, rel_file)
+        except ValueError as exc:
+            errors.append(
+                {
+                    "id": "SECURITY",
+                    "file": rel_file,
+                    "rule": "path_traversal_blocked",
+                    "message": str(exc),
+                }
+            )
+            continue
         if not full_path.is_file():
             errors.append(
                 {
@@ -277,6 +289,21 @@ def validate_queue(
                         "message": f"Raw string Go (`...`) não pode conter crase interna: {dst!r}",
                     }
                 )
+        elif fmt == "rust_literal":
+            if entry.get("rust_kind") == "raw_string":
+                close_seq = '"' + ("#" * int(entry.get("raw_hashes", 0)))
+                if close_seq in dst:
+                    errors.append(
+                        {
+                            "id": eid,
+                            "file": rel_file,
+                            "rule": "rust_raw_delimiter_collision",
+                            "message": (
+                                f"Raw string Rust não pode conter seu delimitador de fechamento "
+                                f"({close_seq!r}): {dst!r}"
+                            ),
+                        }
+                    )
         elif fmt in {"markup_attr", "yaml", "properties", "shell", "markdown", "css_content"}:
             if "\n" in dst or "\r" in dst:
                 errors.append(
@@ -374,7 +401,10 @@ def validate_queue(
     for rel_file, meta in files_meta.items():
         if meta.get("format") != "markup" or not rel_file.lower().endswith((".html", ".htm")):
             continue
-        full_path = project_root / rel_file
+        try:
+            full_path = safe_resolve_under(project_root, rel_file)
+        except ValueError:
+            continue
         if not full_path.is_file():
             continue
         html_raw = full_path.read_text(encoding="utf-8", errors="ignore")

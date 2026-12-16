@@ -65,7 +65,10 @@ PLACEHOLDER_RE = re.compile(
     r"|\$\{[^{}]+\}"               # JS template literal: ${name}
     r"|%\([a-zA-Z0-9_]+\)[#0\- +]?\d*(?:\.\d+)?[diouxXeEfFgGcrs]"  # Python %(name)s
     r"|(?<!\d)%(?:\d+\$)?[#0\-+]?\d*(?:\.\d+)?[diouxXeEfFgGcrs]"  # printf %s, %d, %1$s
-    r"|\{[a-zA-Z0-9_.-]+(?:,[^{}]+)?\}"                            # ICU / format {name}, {0}
+    r"|(?<!\d)%[1-9]\d*(?!\d|\$)"  # Qt QString::arg positional: %1, %2
+    r"|\{\}"                        # Rust / Python empty positional: {}
+    r"|\{:[^{}\s]+\}"               # Rust format specifiers: {:?}, {:#?}, {:.2}
+    r"|\{[a-zA-Z0-9_.-]+(?:[:,][^{}]+)?\}"                         # ICU / C# / Rust / Python: {name}, {0:N2}
     r"|\$[1-9]\d*"                                                 # Positional $1, $2
 )
 

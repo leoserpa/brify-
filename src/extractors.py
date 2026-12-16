@@ -8,7 +8,9 @@ regexes, comparações em runtime, chaves de mapa e invariantes de runa.
 from __future__ import annotations
 
 import re
+import xml.etree.ElementTree as ET
 from typing import Any
+from xml.sax.saxutils import unescape as xml_unescape
 
 from src.common import (
     extract_html_tags,
@@ -351,12 +353,13 @@ def scan_js_ts_tokens(text: str) -> list[tuple[str, int, int, str]]:
                         if ec in ('"', "'"):
                             eq = ec
                             j += 1
-                            while j < n and text[j] != eq:
-                                if text[j] == "\\":
+                            while j < n and text[j] not in (eq, "\n"):
+                                if text[j] == "\\" and j + 1 < n:
                                     j += 2
                                 else:
                                     j += 1
-                            j += 1
+                            if j < n and text[j] == eq:
+                                j += 1
                             continue
                         if ec == "`":
                             j += 1
@@ -749,3 +752,502 @@ def extract_css_content_entries(
             }
         )
 
+
+
+# ---------------------------------------------------------------------------
+# 7. Qt Designer .ui XML extractor (Desktop C++ / PyQt / PySide)
+# ---------------------------------------------------------------------------
+
+_QT_STRING_TAG_RE = re.compile(
+    r"<string(?P<attrs>\s[^<>]*)?>(?P<val>.*?)</string>",
+    re.DOTALL | re.IGNORECASE,
+)
+_QT_NOTR_RE = re.compile(r"""\bnotr\s*=\s*(["'])true\1""", re.IGNORECASE)
+_QT_PROP_NAME_RE = re.compile(r"""<property\b[^<>]*\bname\s*=\s*(["'])([^"']+)\1""", re.IGNORECASE)
+_QT_SHORTCUT_VALUE_RE = re.compile(
+    r"^(?:(?:Ctrl|Alt|Shift|Meta|Cmd)\+)+[A-Za-z0-9_+-]+$|^F(?:[1-9]|1[0-2])$",
+    re.IGNORECASE,
+)
+_QT_SKIP_PROPERTIES = {
+    "stylesheet",
+    "shortcut",
+    "objectname",
+    "icon",
+    "pixmap",
+    "url",
+    "windowfilepath",
+    "inputmask",
+}
+
+
+def extract_qt_ui_entries(
+    content: str,
+    rel_file: str,
+    entries: list[dict[str, Any]],
+) -> None:
+    """Extract translatable <string>...</string> nodes from Qt Designer .ui XML files."""
+    if not re.search(r"<ui\b", content[:800], re.IGNORECASE):
+        return
+    try:
+        ET.fromstring(content)
+    except ET.ParseError:
+        return
+
+    for m in _QT_STRING_TAG_RE.finditer(content):
+        attrs = m.group("attrs") or ""
+        if _QT_NOTR_RE.search(attrs):
+            continue
+
+        # Check enclosing <property name="..."> within preceding 300 chars
+        lookback = content[max(0, m.start() - 300) : m.start()]
+        prop_matches = list(_QT_PROP_NAME_RE.finditer(lookback))
+        prop_name = prop_matches[-1].group(2) if prop_matches else ""
+        if prop_name.lower() in _QT_SKIP_PROPERTIES:
+            continue
+
+        raw_inner = m.group("val")
+        if not raw_inner or not raw_inner.strip():
+            continue
+        decoded = xml_unescape(raw_inner, {"&apos;": "'", "&quot;": '"'})
+        if _QT_SHORTCUT_VALUE_RE.match(decoded.strip()):
+            continue
+        # Strip mnemonic '&' (e.g. '&File' -> 'File') only for human-text check
+        probe = re.sub(r"&([A-Za-zÀ-ÿ])", r"\1", decoded)
+        if not is_translatable_human_text(probe):
+            continue
+
+        val_start, val_end = m.span("val")
+        ctx = f"Qt .ui property='{prop_name}'" if prop_name else f"Qt .ui <string> em {rel_file}"
+        entries.append(
+            {
+                "file": rel_file,
+                "mode": "ui_text",
+                "format": "qt_ui",
+                "raw_inner": raw_inner,
+                "start": val_start,
+                "end": val_end,
+                "context": ctx,
+                "source_text": decoded,
+                "translated_text": "",
+                "skip": False,
+                "placeholders": dict(extract_placeholders(decoded)),
+                "html_tags": dict(extract_html_tags(decoded)),
+            }
+        )
+
+
+# ---------------------------------------------------------------------------
+# 8. .NET / C# .resx XML resource extractor (WinForms / WPF / MAUI / Blazor)
+# ---------------------------------------------------------------------------
+
+_RESX_DATA_RE = re.compile(
+    r"<data\b(?P<attrs>[^<>]*?)>(?P<body>.*?)</data>",
+    re.DOTALL | re.IGNORECASE,
+)
+_RESX_VALUE_RE = re.compile(
+    r"<value(?:\s[^<>]*)?>(?P<val>.*?)</value>",
+    re.DOTALL | re.IGNORECASE,
+)
+_RESX_COMMENT_RE = re.compile(
+    r"<comment(?:\s[^<>]*)?>(?P<cmt>.*?)</comment>",
+    re.DOTALL | re.IGNORECASE,
+)
+_XML_ATTR_RE = re.compile(r"""\b([A-Za-z_][A-Za-z0-9_.:-]*)\s*=\s*(["'])([^"']*)\2""")
+_RESX_SKIP_KEY_SUFFIXES = (
+    ".Name",
+    ".Type",
+    ".Parent",
+    ".ZOrder",
+    ".LayoutSettings",
+    ".ImageStream",
+)
+
+
+def extract_resx_entries(
+    content: str,
+    rel_file: str,
+    entries: list[dict[str, Any]],
+) -> None:
+    """Extract human string <data><value>...</value></data> nodes from .NET .resx XML files."""
+    try:
+        ET.fromstring(content)
+    except ET.ParseError:
+        return
+
+    for m in _RESX_DATA_RE.finditer(content):
+        attrs_raw = m.group("attrs")
+        attr_map = {am.group(1).lower(): am.group(3) for am in _XML_ATTR_RE.finditer(attrs_raw)}
+        key_name = attr_map.get("name", "")
+        if not key_name:
+            continue
+        if "mimetype" in attr_map:
+            continue
+        if "type" in attr_map and "system.string" not in attr_map["type"].lower():
+            continue
+        if key_name.startswith(">>"):
+            continue
+        if key_name.startswith("$this.") and not key_name.endswith((".Text", ".Title", ".ToolTip")):
+            continue
+        if key_name.endswith(_RESX_SKIP_KEY_SUFFIXES):
+            continue
+
+        body = m.group("body")
+        vm = _RESX_VALUE_RE.search(body)
+        if not vm:
+            continue
+        raw_inner = vm.group("val")
+        if not raw_inner or not raw_inner.strip():
+            continue
+        decoded = xml_unescape(raw_inner, {"&apos;": "'", "&quot;": '"'})
+        if not is_translatable_human_text(decoded):
+            continue
+
+        cm = _RESX_COMMENT_RE.search(body)
+        cmt_txt = xml_unescape(cm.group("cmt").strip()) if cm and cm.group("cmt").strip() else ""
+        ctx = f".resx '{key_name}' ({cmt_txt})" if cmt_txt else f".resx '{key_name}'"
+
+        abs_s = m.start("body") + vm.start("val")
+        abs_e = m.start("body") + vm.end("val")
+        entries.append(
+            {
+                "file": rel_file,
+                "mode": "i18n",
+                "format": "resx",
+                "raw_inner": raw_inner,
+                "resx_key": key_name,
+                "start": abs_s,
+                "end": abs_e,
+                "context": ctx,
+                "source_text": decoded,
+                "translated_text": "",
+                "skip": False,
+                "placeholders": dict(extract_placeholders(decoded)),
+                "html_tags": dict(extract_html_tags(decoded)),
+            }
+        )
+
+
+# ---------------------------------------------------------------------------
+# 9. Rust UI & CLI lexical extractor (egui / iced / tauri / clap / thiserror)
+# ---------------------------------------------------------------------------
+
+_RUST_EXCLUDED_PREFIX_RE = re.compile(
+    r"(?:include_str!|include_bytes!|env!|option_env!|concat!|cfg!|asm!|format_args!"
+    r"|Regex::new|RegexBuilder::new|RegexSet::new)\s*\(\s*$"
+    r"|#\[\s*(?:serde|cfg|derive|allow|warn|deny|repr|link)\b[^\]]*$"
+    r"|\bextern\s+$"
+    r"|\b(?:long|short|name|id|value_name|env|default_value|default_value_t|alias)\s*=\s*$"
+    r"|(?:MenuItem::with_id|Submenu::with_id|CustomMenuItem::new)\s*\(\s*$"
+    r"|\.(?:starts_with|ends_with|contains|find|trim_start_matches|trim_end_matches)\s*\(\s*$"
+    r"|(?:==|!=)\s*$"
+)
+
+_RUST_UI_CTX_RE = re.compile(
+    r"\bui\s*\.\s*(?:heading|label|button|small_button|selectable_label|hyperlink_to|collapsing|menu_button)\s*\(\s*$"
+    r"|\bui\s*\.\s*(?:checkbox|radio_value|selectable_value)\s*\([^()\n]*,\s*$"
+    r"|\.\s*(?:on_hover_text|hint_text|title|window_title|with_title|placeholder|tooltip|label|caption|set_title|set_description)\s*\(\s*$"
+    r"|(?:MenuItem::with_id|Submenu::with_id|CustomMenuItem::new)\s*\([^,\n]+,\s*$"
+    r"|\bSubmenu::new\s*\(\s*$"
+)
+
+_RUST_CLI_CTX_RE = re.compile(
+    r"\b(?:help|long_help|about|long_about|after_help|before_help)\s*=\s*$"
+    r"|\.\s*(?:about|long_about|help|long_help|after_help|before_help)\s*\(\s*$"
+    r"|#\[\s*error\s*\(\s*$"
+    r"|\b(?:println|eprintln|bail|anyhow|eyre)!\s*\(\s*$"
+)
+
+
+def _decode_rust_normal_string(inner: str) -> tuple[str | None, bool]:
+    """Decode a normal Rust string body (without outer quotes). Returns (decoded, has_binary_escape)."""
+    out: list[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            return None, True
+        nxt = inner[i + 1]
+        if nxt == "n":
+            out.append("\n")
+            i += 2
+        elif nxt == "r":
+            out.append("\r")
+            i += 2
+        elif nxt == "t":
+            out.append("\t")
+            i += 2
+        elif nxt == "\\":
+            out.append("\\")
+            i += 2
+        elif nxt == '"':
+            out.append('"')
+            i += 2
+        elif nxt == "'":
+            out.append("'")
+            i += 2
+        elif nxt == "0":
+            return None, True
+        elif nxt in ("x", "u"):
+            # Skip binary/ANSI hex or explicit unicode codepoint escapes to preserve exact bytes
+            return None, True
+        elif nxt == "\n":
+            # Rust string line-continuation backslash: skips newline and leading whitespace
+            i += 2
+            while i < n and inner[i] in " \t\r\n":
+                i += 1
+        else:
+            out.append(nxt)
+            i += 2
+    return "".join(out), False
+
+
+def scan_rust_tokens(
+    content: str,
+    strict: bool = False,
+) -> list[tuple[str, int, int, str, str, int]]:
+    """
+    Tokenize Rust string literals safely while skipping comments (including nested /* ... */),
+    lifetimes ('a, 'static), char literals ('x', '{', '\\''), raw identifiers (r#type), and byte/C strings.
+    Returns tuples of (kind, start, end, raw_token, decoded_value, raw_hashes).
+    """
+    tokens: list[tuple[str, int, int, str, str, int]] = []
+    n = len(content)
+    i = 0
+    delim_stack: list[str] = []
+    match_open = {")": "(", "]": "[", "}": "{"}
+
+    while i < n:
+        # 1. Line comment
+        if content.startswith("//", i):
+            nl = content.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+
+        # 2. Nested block comment /* ... /* ... */ ... */
+        if content.startswith("/*", i):
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if content.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                elif content.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            if strict and depth != 0:
+                raise ValueError("Comentário de bloco Rust não fechado")
+            i = j
+            continue
+
+        ch = content[i]
+
+        # 3. Byte / C raw strings: br#"..."# or cr#"..."#
+        if content[i : i + 2] in ("br", "cr") and (i == 0 or not (content[i - 1].isalnum() or content[i - 1] == "_")):
+            k = i + 2
+            while k < n and content[k] == "#":
+                k += 1
+            if k < n and content[k] == '"':
+                hashes = k - (i + 2)
+                close_seq = '"' + ("#" * hashes)
+                end_pos = content.find(close_seq, k + 1)
+                if end_pos == -1:
+                    if strict:
+                        raise ValueError("Raw byte/c-string Rust não fechada")
+                    return tokens
+                i = end_pos + len(close_seq)
+                continue
+
+        # 4. Byte / C normal strings or byte char: b"...", c"...", b'...'
+        if ch in ("b", "c") and (i == 0 or not (content[i - 1].isalnum() or content[i - 1] == "_")):
+            if i + 1 < n and content[i + 1] == '"':
+                j = i + 2
+                closed = False
+                while j < n:
+                    if content[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if content[j] == '"':
+                        j += 1
+                        closed = True
+                        break
+                    j += 1
+                if strict and not closed:
+                    raise ValueError("Byte/C string Rust não fechada")
+                i = j
+                continue
+            if ch == "b" and i + 1 < n and content[i + 1] == "'":
+                j = i + 2
+                if j < n and content[j] == "\\":
+                    j += 2
+                    while j < n and content[j] != "'":
+                        j += 1
+                    i = j + 1 if j < n else n
+                else:
+                    i = min(n, j + 2)
+                continue
+
+        # 5. Raw string literal: r"..." or r#"..."# (must be followed by #* + '"', not r#ident!)
+        if ch == "r" and (i == 0 or not (content[i - 1].isalnum() or content[i - 1] == "_")):
+            k = i + 1
+            while k < n and content[k] == "#":
+                k += 1
+            if k < n and content[k] == '"':
+                hashes = k - (i + 1)
+                close_seq = '"' + ("#" * hashes)
+                end_pos = content.find(close_seq, k + 1)
+                if end_pos == -1:
+                    if strict:
+                        raise ValueError("Raw string Rust não fechada")
+                    return tokens
+                tok_end = end_pos + len(close_seq)
+                raw_tok = content[i:tok_end]
+                inner_val = content[k + 1 : end_pos]
+                tokens.append(("raw_string", i, tok_end, raw_tok, inner_val, hashes))
+                i = tok_end
+                continue
+            if k > i + 1 and k < n and (content[k].isalpha() or content[k] == "_"):
+                # Raw identifier like r#type
+                j = k + 1
+                while j < n and (content[j].isalnum() or content[j] == "_"):
+                    j += 1
+                i = j
+                continue
+
+        # 6. Normal string literal: "..."
+        if ch == '"':
+            j = i + 1
+            closed = False
+            while j < n:
+                if content[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if content[j] == '"':
+                    closed = True
+                    break
+                j += 1
+            if not closed:
+                if strict:
+                    raise ValueError("String Rust não fechada")
+                return tokens
+            tok_end = j + 1
+            raw_tok = content[i:tok_end]
+            inner_raw = content[i + 1 : j]
+            decoded, has_bin = _decode_rust_normal_string(inner_raw)
+            if not has_bin and decoded is not None:
+                tokens.append(("string", i, tok_end, raw_tok, decoded, 0))
+            i = tok_end
+            continue
+
+        # 7. Char literal ('x', '{', '\'') vs Lifetime ('a, 'static, '_)
+        if ch == "'":
+            if i + 1 < n and content[i + 1] == "\\":
+                j = i + 2
+                while j < n and content[j] not in ("'", "\n"):
+                    j += 1
+                if strict and (j >= n or content[j] != "'"):
+                    raise ValueError("Char literal escapado Rust inválido")
+                i = j + 1 if j < n else n
+                continue
+            if i + 2 < n and content[i + 2] == "'" and content[i + 1] not in ("'", "\n", "\r"):
+                i += 3
+                continue
+            # Lifetime / loop label
+            j = i + 1
+            if j < n and content.startswith("r#", j):
+                j += 2
+            while j < n and (content[j].isalnum() or content[j] == "_"):
+                j += 1
+            i = j if j > i + 1 else i + 1
+            continue
+
+        # 8. Delimiter balance tracking for verify_rust_syntax
+        if ch in "([{":
+            delim_stack.append(ch)
+            i += 1
+            continue
+        if ch in ")]}":
+            if strict:
+                if not delim_stack or delim_stack[-1] != match_open[ch]:
+                    raise ValueError(f"Delimitador Rust desbalanceado: {ch!r}")
+                delim_stack.pop()
+            elif delim_stack and delim_stack[-1] == match_open[ch]:
+                delim_stack.pop()
+            i += 1
+            continue
+
+        # 9. Identifier step
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (content[j].isalnum() or content[j] == "_"):
+                j += 1
+            i = j
+            continue
+
+        i += 1
+
+    if strict and delim_stack:
+        raise ValueError(f"Delimitadores Rust não fechados: {delim_stack!r}")
+    return tokens
+
+
+def verify_rust_syntax(content: str) -> None:
+    """Verify lexical & delimiter integrity of a Rust source file (raises ValueError on corruption)."""
+    scan_rust_tokens(content, strict=True)
+
+
+def extract_rust_entries(
+    content: str,
+    rel_file: str,
+    entries: list[dict[str, Any]],
+    include_cli_code: bool = False,
+    is_test_file: bool = False,
+) -> None:
+    """Extract safe UI (egui/iced/tauri) and CLI (clap/thiserror/println!) strings from Rust .rs files."""
+    tokens = scan_rust_tokens(content, strict=False)
+    for kind, start, end, raw_tok, val, raw_hashes in tokens:
+        if not is_translatable_human_text(val):
+            continue
+
+        prefix = content[max(0, start - 180) : start]
+        suffix = content[end : min(len(content), end + 40)].lstrip()
+
+        # Never touch match arms (`"cmd" =>`), comparisons, serde/cfg attributes, or technical macros
+        if suffix.startswith(("=>", "==", "!=")):
+            continue
+        if _RUST_EXCLUDED_PREFIX_RE.search(prefix):
+            continue
+
+        is_ui = bool(_RUST_UI_CTX_RE.search(prefix))
+        is_cli = bool(_RUST_CLI_CTX_RE.search(prefix)) or (include_cli_code and has_cjk(val))
+
+        if not is_ui and not (include_cli_code and is_cli):
+            continue
+
+        line_no = content.count("\n", 0, start) + 1
+        entry_mode = "ui_text" if is_ui else ("rust_test" if is_test_file else "rust_code")
+        entries.append(
+            {
+                "file": rel_file,
+                "mode": entry_mode,
+                "format": "rust_literal",
+                "rust_kind": kind,
+                "raw_hashes": raw_hashes,
+                "raw_token": raw_tok,
+                "start": start,
+                "end": end,
+                "is_test": is_test_file,
+                "context": f"Rust {'UI' if is_ui else 'CLI'} em {rel_file}:{line_no}",
+                "source_text": val,
+                "translated_text": "",
+                "skip": False,
+                "placeholders": dict(extract_placeholders(val)),
+                "html_tags": dict(extract_html_tags(val)),
+            }
+        )

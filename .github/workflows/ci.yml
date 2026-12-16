@@ -26,10 +26,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -83,6 +83,7 @@ jobs:
               "docs/decisions/ADR-004-stdlib-python-e-lotes.md",
               "docs/decisions/ADR-005-extratores-fullstack-e-guardrails-funcionais.md",
               "docs/decisions/ADR-006-context-stitching-visual-guard-incremental.md",
+              "docs/decisions/ADR-007-higiene-tm-e-ecossistemas-nativos-rust-qt-resx.md",
           ]
           for rel in required:
               p = Path(rel)

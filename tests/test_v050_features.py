@@ -6,7 +6,7 @@ from pathlib import Path
 
 from src.applier import apply_changes
 from src.batcher import learn_memory, split_batches
-from src.cli import main as cli_main
+from src.cli import VERSION, main as cli_main
 from src.code_guard import audit_code_integrity
 from src.common import load_json, save_json
 from src.i18n_inspector import inspect_i18n_wiring
@@ -430,7 +430,7 @@ class TestVisualGuardAndUnifiedCli(unittest.TestCase):
             self.assertEqual(cli_main(["--version"]), 0)
             self.assertEqual(cli_main(["--help"]), 0)
         out = buf.getvalue()
-        self.assertIn("BRify v0.5.0", out)
+        self.assertIn(f"BRify v{VERSION}", out)
         self.assertIn("visual", out)
         self.assertIn("inspect-i18n", out)
 

@@ -36,7 +36,7 @@ from src.applier import (  # noqa: E402
     rollback_backup,
 )
 from src.common import load_json, safe_resolve_under, save_json  # noqa: E402
-from src.extractors import verify_go_syntax  # noqa: E402
+from src.extractors import verify_go_syntax, verify_rust_syntax  # noqa: E402
 from src.scanner import _line_col_to_char_offset  # noqa: E402
 
 
@@ -238,6 +238,9 @@ def audit_code_integrity(
                 "markup",
                 "po",
                 "android_xml",
+                "qt_ui",
+                "resx",
+                "rust_literal",
                 "js_locale",
                 "js_code",
                 "go_literal",
@@ -270,7 +273,13 @@ def audit_code_integrity(
                         proofs.append("go_lexical_syntax_verified")
                     except ValueError as exc:
                         violations.append(f"Sintaxe Go inválida: {exc}")
-                elif fmt == "android_xml":
+                elif fmt == "rust_literal":
+                    try:
+                        verify_rust_syntax(curr_text)
+                        proofs.append("rust_lexical_syntax_verified")
+                    except ValueError as exc:
+                        violations.append(f"Sintaxe Rust inválida: {exc}")
+                elif fmt in {"android_xml", "qt_ui", "resx"}:
                     try:
                         ET.fromstring(curr_text)
                         proofs.append("xml_well_formed")
@@ -324,6 +333,27 @@ def audit_code_integrity(
                     proofs.append("new_pt_br_json_valid")
                 except json.JSONDecodeError as exc:
                     violations.append(f"Novo arquivo JSON inválido ({rel_created}): {exc}")
+        elif current_file.suffix.lower() == ".resx":
+            curr_text = current_file.read_text(encoding="utf-8")
+            try:
+                ET.fromstring(curr_text)
+                proofs.append("new_pt_br_resx_xml_well_formed")
+            except ET.ParseError as exc:
+                violations.append(f"Novo arquivo .resx XML inválido ({rel_created}): {exc}")
+            if source_rel:
+                src_file = safe_resolve_under(project_root, source_rel)
+                if src_file.is_file():
+                    exp_txt, _, _ = _compute_expected_and_spans(
+                        src_file.read_text(encoding="utf-8"),
+                        entries_by_source.get(source_rel, []),
+                        file_format="resx",
+                    )
+                    if curr_text != exp_txt:
+                        violations.append(
+                            f"Alteração fora dos spans de tradução detectada em '{rel_created}'!"
+                        )
+                    else:
+                        proofs.append("new_pt_br_non_translation_bytes_identical_100pct")
         else:
             proofs.append("new_locale_file_present")
 

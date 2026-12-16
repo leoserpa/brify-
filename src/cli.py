@@ -35,7 +35,7 @@ from src import (  # noqa: E402
     visual_guard,
 )
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 HELP_TEXT = f"""BRify v{VERSION} — Tradutor Cirúrgico de Software para Português do Brasil (PT-BR)
 
@@ -43,7 +43,7 @@ Uso:
   python3 src/cli.py <comando> [opções]
 
 Comandos disponíveis:
-  scan          Mapeia strings de UI, i18n, JSX, AST Python, HTML, CSS e Markdown
+  scan          Mapeia UI, i18n, JSX, AST Python, Rust, Qt .ui, .resx, HTML, CSS e Markdown
   inspect-i18n  Inspeciona bibliotecas i18n e registro de locale pt-BR (somente leitura)
   split         Aplica Memória + Catálogo Incremental e divide pendências em lotes
   merge         Reúne lotes traduzidos de volta na fila principal

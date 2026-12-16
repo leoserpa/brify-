@@ -49,8 +49,17 @@ def _is_structurally_compatible(src: str, dst: str) -> bool:
     )
 
 
-def _load_memory_map(glossary_path: Path, memory_path: Path) -> dict[str, str]:
+def _load_memory_map(
+    glossary_path: Path,
+    memory_path: Path,
+    local_memory_path: Path | None = None,
+) -> dict[str, str]:
     merged: dict[str, str] = {}
+    if local_memory_path is not None and local_memory_path.is_file():
+        lmem = load_json(local_memory_path)
+        for k, v in lmem.get("entries", {}).items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                merged[k] = v
     if glossary_path.is_file():
         glossary = load_json(glossary_path)
         for k, v in glossary.get("preferred_translations", {}).items():
@@ -111,12 +120,13 @@ def split_batches(
     batch_size: int = 60,
     previous_queue_path: Path | None = None,
     catalog_dir: Path | None = None,
+    local_memory_path: Path | None = None,
 ) -> dict[str, Any]:
     if not queue_path.is_file():
         raise FileNotFoundError(f"Fila de tradução não encontrada: {queue_path}")
 
     queue = load_json(queue_path)
-    memory_map = _load_memory_map(glossary_path, memory_path)
+    memory_map = _load_memory_map(glossary_path, memory_path, local_memory_path=local_memory_path)
     ctx_inc_map, txt_inc_map = _load_incremental_maps(
         queue.get("project_root", ""), previous_queue_path, catalog_dir
     )
@@ -363,6 +373,12 @@ def main() -> int:
     p_split.add_argument("--batches-dir", type=Path, default=ROOT_DIR / "work" / "batches")
     p_split.add_argument("--glossary", type=Path, default=ROOT_DIR / "config" / "glossary_pt_br.json")
     p_split.add_argument("--memory", type=Path, default=ROOT_DIR / "config" / "translation_memory.json")
+    p_split.add_argument(
+        "--local-memory",
+        type=Path,
+        default=ROOT_DIR / "work" / "local_memory.json",
+        help="Memória local aprendida (ignorada pelo Git para não poluir o repositório global)",
+    )
     p_split.add_argument("--batch-size", type=int, default=60)
     p_split.add_argument(
         "--previous-queue",
@@ -386,10 +402,21 @@ def main() -> int:
     p_merge.add_argument("--queue", type=Path, default=ROOT_DIR / "work" / "translation_queue.json")
     p_merge.add_argument("--batches-dir", type=Path, default=ROOT_DIR / "work" / "batches")
 
-    p_learn = sub.add_parser("learn", help="Salva novas traduções validadas na memória global e catálogo incremental")
+    p_learn = sub.add_parser("learn", help="Salva novas traduções validadas na memória local e catálogo incremental")
     p_learn.add_argument("--queue", type=Path, default=ROOT_DIR / "work" / "translation_queue.json")
     p_learn.add_argument("--report", type=Path, default=ROOT_DIR / "work" / "validation_report.json")
-    p_learn.add_argument("--memory", type=Path, default=ROOT_DIR / "config" / "translation_memory.json")
+    p_learn.add_argument("--memory", type=Path, default=None, help="Caminho explícito de memória destino")
+    p_learn.add_argument(
+        "--local-memory",
+        type=Path,
+        default=ROOT_DIR / "work" / "local_memory.json",
+        help="Memória local aprendida (padrão; ignorada pelo Git)",
+    )
+    p_learn.add_argument(
+        "--promote-global",
+        action="store_true",
+        help="Promove entradas curtas aprendidas diretamente para config/translation_memory.json",
+    )
     p_learn.add_argument("--catalog-dir", type=Path, default=ROOT_DIR / "work" / "catalogs")
 
     args = parser.parse_args()
@@ -404,6 +431,7 @@ def main() -> int:
             args.batch_size,
             previous_queue_path=args.previous_queue,
             catalog_dir=cat_dir,
+            local_memory_path=args.local_memory,
         )
         print(
             f"[BATCHER] Entradas totais: {res['total_entries']} | "
@@ -422,9 +450,18 @@ def main() -> int:
         )
         return 0
     if args.command == "learn":
-        res = learn_memory(args.queue, args.report, args.memory, catalog_dir=args.catalog_dir)
+        if args.memory is not None:
+            target_mem = args.memory
+            mem_label = "Memória customizada"
+        elif args.promote_global:
+            target_mem = ROOT_DIR / "config" / "translation_memory.json"
+            mem_label = "Memória global"
+        else:
+            target_mem = args.local_memory
+            mem_label = "Memória local"
+        res = learn_memory(args.queue, args.report, target_mem, catalog_dir=args.catalog_dir)
         print(
-            f"[BATCHER] Memória global: +{res['added']} novas entradas (total: {res['total_memory_entries']}) | "
+            f"[BATCHER] {mem_label}: +{res['added']} novas entradas (total: {res['total_memory_entries']}) | "
             f"Catálogo incremental salvo: {res['catalog_saved_entries']} entradas"
         )
         return 0

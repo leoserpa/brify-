@@ -22,7 +22,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+import re
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as xml_escape
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -38,7 +40,7 @@ from src.common import (  # noqa: E402
     save_json,
     sha256_file,
 )
-from src.extractors import verify_go_syntax  # noqa: E402
+from src.extractors import verify_go_syntax, verify_rust_syntax  # noqa: E402
 
 
 class SafetyError(RuntimeError):
@@ -136,19 +138,20 @@ def _format_go_string_literal(value: str, quote: str) -> str:
     return f'"{escaped}"'
 
 
+def _escape_js_template_chunk(value: str) -> str:
+    escaped = re.sub(r"(?<!\\)`", r"\\`", value)
+    return re.sub(r"(?<!\\)\$\{", r"\\${", escaped)
+
+
 def _format_js_code_token(value: str, quote: str, token_kind: str) -> str:
     if token_kind == "template":
-        escaped = value.replace("`", "\\`")
-        return f"`{escaped}`"
+        return f"`{_escape_js_template_chunk(value)}`"
     if token_kind == "template_head":
-        escaped = value.replace("`", "\\`")
-        return f"`{escaped}$" + "{"
+        return f"`{_escape_js_template_chunk(value)}$" + "{"
     if token_kind == "template_middle":
-        escaped = value.replace("`", "\\`")
-        return "}" + f"{escaped}$" + "{"
+        return "}" + f"{_escape_js_template_chunk(value)}$" + "{"
     if token_kind == "template_tail":
-        escaped = value.replace("`", "\\`")
-        return "}" + f"{escaped}`"
+        return "}" + f"{_escape_js_template_chunk(value)}`"
     q = quote if quote in ('"', "'") else '"'
     return f"{q}{_escape_js_string(value, q)}{q}"
 
@@ -181,7 +184,34 @@ def format_span_replacement(entry: dict[str, Any], file_format: str) -> str:
         return _escape_markup_attr(dst, entry.get("quote", '"'))
     if entry_fmt == "shell":
         return _escape_shell_value(dst, entry.get("quote", '"'))
+    if entry_fmt in {"qt_ui", "resx"}:
+        return xml_escape(dst)
+    if entry_fmt == "rust_literal":
+        return _format_rust_string_literal(
+            dst,
+            entry.get("rust_kind", "string"),
+            int(entry.get("raw_hashes", 0)),
+        )
     return dst
+
+
+def _format_rust_string_literal(value: str, rust_kind: str, raw_hashes: int) -> str:
+    if rust_kind == "raw_string":
+        hashes = "#" * max(0, raw_hashes)
+        close_seq = '"' + hashes
+        if close_seq in value:
+            raise SafetyError(
+                f"Raw string Rust não pode conter delimitador {close_seq!r}: {value!r}"
+            )
+        return f'r{hashes}"{value}"{hashes}'
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+        .replace('"', '\\"')
+    )
+    return f'"{escaped}"'
 
 
 def _format_python_string_literal(value: str, quote: str) -> str:
@@ -203,6 +233,9 @@ def _derive_pt_br_path(rel_path: str) -> str:
     p = Path(rel_path)
     if LOCALE_FILE_RE.match(p.stem):
         return (p.parent / f"pt-BR{p.suffix}").as_posix()
+    dotted = re.match(r"^(.+)\.([A-Za-z]{2}(?:[-_][A-Za-z]{2,4})?)$", p.stem)
+    if dotted and LOCALE_FILE_RE.match(dotted.group(2)):
+        return (p.parent / f"{dotted.group(1)}.pt-BR{p.suffix}").as_posix()
     parts = list(p.parts)
     for idx in range(len(parts) - 2, -1, -1):
         if LOCALE_FILE_RE.match(parts[idx]):
@@ -264,7 +297,14 @@ def _apply_span_entries(
         prev_end = end
 
         entry_fmt = entry.get("format", file_format)
-        if file_format == "python_ast" or entry_fmt in {"python_ast", "python_ui_str", "python_ast_str", "go_literal", "js_code"}:
+        if file_format == "python_ast" or entry_fmt in {
+            "python_ast",
+            "python_ui_str",
+            "python_ast_str",
+            "go_literal",
+            "js_code",
+            "rust_literal",
+        }:
             actual = raw_content[start:end]
             expected_raw = entry.get("raw_token")
             if actual != expected_raw:
@@ -274,7 +314,11 @@ def _apply_span_entries(
                 )
         elif file_format != "po":
             actual = raw_content[start:end]
-            expected_span = entry.get("raw_inner", entry["source_text"]) if entry_fmt == "css_content" else entry["source_text"]
+            expected_span = (
+                entry.get("raw_inner", entry["source_text"])
+                if entry_fmt in {"css_content", "qt_ui", "resx"}
+                else entry["source_text"]
+            )
             if actual != expected_span:
                 raise SafetyError(
                     f"Divergência exata no span [{start}:{end}] de {entry['file']} ({entry['id']}): "
@@ -288,7 +332,7 @@ def _apply_span_entries(
         replacement = format_span_replacement(entry, file_format=file_format)
         result = result[:start] + replacement + result[end:]
 
-    if file_format == "android_xml":
+    if file_format in {"android_xml", "qt_ui", "resx"}:
         try:
             ET.fromstring(result)
         except ET.ParseError as exc:
@@ -303,6 +347,11 @@ def _apply_span_entries(
             verify_go_syntax(result)
         except ValueError as exc:
             raise SafetyError(f"Sintaxe Go inválida após tradução: {exc}") from exc
+    elif file_format == "rust_literal":
+        try:
+            verify_rust_syntax(result)
+        except ValueError as exc:
+            raise SafetyError(f"Sintaxe Rust inválida após tradução: {exc}") from exc
 
     return result
 
@@ -348,14 +397,15 @@ def build_planned_changes(
             new_content = _apply_json_entries(raw_content, file_entries, indent=meta.get("indent", 2))
             if i18n_mode == "create-pt-br":
                 target_rel = _derive_pt_br_path(rel_file)
-                is_new = not (project_root / target_rel).exists()
+                target_path = safe_resolve_under(project_root, target_rel)
+                is_new = not target_path.exists()
                 planned.append(
                     {
                         "source_rel": rel_file,
                         "target_rel": target_rel,
                         "format": fmt,
                         "is_new_file": is_new,
-                        "original_content": "" if is_new else (project_root / target_rel).read_text(encoding="utf-8"),
+                        "original_content": "" if is_new else target_path.read_text(encoding="utf-8"),
                         "new_content": new_content,
                         "entries_count": len(file_entries),
                     }
@@ -376,6 +426,9 @@ def build_planned_changes(
             "markup",
             "po",
             "android_xml",
+            "qt_ui",
+            "resx",
+            "rust_literal",
             "js_locale",
             "js_code",
             "go_literal",
@@ -387,16 +440,17 @@ def build_planned_changes(
             "css",
         }:
             new_content = _apply_span_entries(raw_content, file_entries, file_format=fmt)
-            if fmt in {"js_locale", "yaml"} and i18n_mode == "create-pt-br":
+            if fmt in {"js_locale", "yaml", "resx"} and i18n_mode == "create-pt-br":
                 target_rel = _derive_pt_br_path(rel_file)
-                is_new = not (project_root / target_rel).exists()
+                target_path = safe_resolve_under(project_root, target_rel)
+                is_new = not target_path.exists()
                 planned.append(
                     {
                         "source_rel": rel_file,
                         "target_rel": target_rel,
                         "format": fmt,
                         "is_new_file": is_new,
-                        "original_content": "" if is_new else (project_root / target_rel).read_text(encoding="utf-8"),
+                        "original_content": "" if is_new else target_path.read_text(encoding="utf-8"),
                         "new_content": new_content,
                         "entries_count": len(file_entries),
                     }
@@ -420,20 +474,22 @@ def build_planned_changes(
 
 
 def _verify_written_files(project_root: Path, planned: list[dict[str, Any]]) -> None:
-    """Built-in post-write syntax verification for JSON, XML, Python, Go, and Shell files."""
+    """Built-in post-write syntax verification for JSON, XML/.ui/.resx, Python, Go, Rust, and Shell files."""
     bash_path = shutil.which("bash")
     for item in planned:
-        target = project_root / item["target_rel"]
+        target = safe_resolve_under(project_root, item["target_rel"])
         content = target.read_text(encoding="utf-8")
         suffix = target.suffix.lower()
         if suffix == ".json":
             json.loads(content)
-        elif suffix == ".xml":
+        elif suffix in {".xml", ".ui", ".resx"}:
             ET.fromstring(content)
         elif suffix == ".py":
             ast.parse(content)
         elif suffix == ".go":
             verify_go_syntax(content)
+        elif suffix == ".rs":
+            verify_rust_syntax(content)
         elif suffix == ".sh" and bash_path:
             proc = subprocess.run(
                 [bash_path, "-n", str(target)],

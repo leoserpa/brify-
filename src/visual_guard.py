@@ -17,6 +17,7 @@ SEM modificar nenhum arquivo do projeto-alvo:
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import re
 import shutil
@@ -32,7 +33,6 @@ if str(ROOT_DIR) not in sys.path:
 
 from src.common import (  # noqa: E402
     has_cjk,
-    is_translatable_human_text,
     load_json,
     safe_resolve_under,
     save_json,
@@ -241,7 +241,7 @@ def _run_static_css_checks(html_content: str, rel_file: str) -> list[dict[str, A
 
 def _inject_probe_html(raw_html: str, base_dir: Path) -> str:
     base_uri = base_dir.resolve().as_uri().rstrip("/") + "/"
-    base_tag = f'<base href="{base_uri}">'
+    base_tag = f'<base href="{html.escape(base_uri, quote=True)}">'
     if re.search(r"<head\b[^>]*>", raw_html, re.IGNORECASE):
         injected = re.sub(
             r"(<head\b[^>]*>)",
